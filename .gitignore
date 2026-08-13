@@ -32,3 +32,11 @@ dpdk/.travis.yml
 .code.yml
 .orange-ci.yml
 SMEDockerfile
+
+# Local backup / temporary files
+*.bak
+*.save
+*.swp
+*before*
+*.log
+wanacc_fstack
