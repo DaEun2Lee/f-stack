@@ -58,6 +58,9 @@ struct	sockopt {
 };
 
 int	sosetopt(struct socket *so, struct sockopt *sopt);
+#ifdef SOMIGRATION
+int     somigsetopt(struct socket *so, struct sockopt *sopt, struct thread *td);
+#endif
 int	sogetopt(struct socket *so, struct sockopt *sopt);
 int	sooptcopyin(struct sockopt *sopt, void *buf, size_t len, size_t minlen);
 int	sooptcopyout(struct sockopt *sopt, const void *buf, size_t len);

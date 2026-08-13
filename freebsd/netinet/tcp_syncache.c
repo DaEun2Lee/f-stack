@@ -128,9 +128,11 @@ SYSCTL_INT(_net_inet_tcp, OID_AUTO, functions_inherit_listen_socket_stack,
 #endif
 
 static void	 syncache_drop(struct syncache *, struct syncache_head *);
-static void	 syncache_free(struct syncache *);
-static void	 syncache_insert(struct syncache *, struct syncache_head *);
-static int	 syncache_respond(struct syncache *, const struct mbuf *, int);
+#ifndef SOMIGRATION
+static void syncache_free(struct syncache *);
+static void syncache_insert(struct syncache *, struct syncache_head *);
+static int syncache_respond(struct syncache *, const struct mbuf *, int);
+#endif
 static struct	 socket *syncache_socket(struct syncache *, struct socket *,
 		    struct mbuf *m);
 static void	 syncache_timeout(struct syncache *sc, struct syncache_head *sch,
@@ -228,7 +230,11 @@ static MALLOC_DEFINE(M_SYNCACHE, "syncache", "TCP syncache");
 /*
  * Requires the syncache entry to be already removed from the bucket list.
  */
+#ifdef SOMIGRATION
+void
+#else
 static void
+#endif
 syncache_free(struct syncache *sc)
 {
 
@@ -365,7 +371,11 @@ syncache_destroy(void)
  * Inserts a syncache entry into the specified bucket row.
  * Locks and unlocks the syncache_head autonomously.
  */
+#ifdef SOMIGRATION
+void
+#else
 static void
+#endif
 syncache_insert(struct syncache *sc, struct syncache_head *sch)
 {
 	struct syncache *sc2;
@@ -1859,7 +1869,11 @@ tfo_expanded:
  * Send SYN|ACK or ACK to the peer.  Either in response to a peer's segment,
  * i.e. m0 != NULL, or upon 3WHS ACK timeout, i.e. m0 == NULL.
  */
+#ifdef SOMIGRATION
+int
+#else
 static int
+#endif
 syncache_respond(struct syncache *sc, const struct mbuf *m0, int flags)
 {
 	struct ip *ip = NULL;

@@ -273,6 +273,22 @@ struct tcpcb {
 	struct mbufq t_inpkts;		/* List of saved input packets. */
 	struct mbufq t_outpkts;		/* List of saved output packets. */
 #endif
+#ifdef SOMIGRATION
+        uint32_t ack_max;
+        uint32_t seq_nxt;
+        uint32_t ack_nxt;
+        uint32_t last_snd_cwnd;
+        uint32_t t_snd_off;
+        uint32_t t_snd_off_local;
+        uint16_t t_throttle;
+        uint8_t  unack_flush;
+        uint8_t  instant_ack_delivery;
+        uint16_t continuous_packet_delivery;
+        uint16_t flushpkt;
+        uint16_t rolechange;
+        uint16_t t_packet_ctlso;
+        uint32_t t_currctlso;
+#endif
 };
 #endif	/* _KERNEL || _WANT_TCPCB */
 
@@ -502,6 +518,8 @@ struct in_conninfo;
 
 struct tcptw {
 	struct inpcb	*tw_inpcb;	/* XXX back pointer to internet pcb */
+	uint32_t	t_port:16,
+			t_unused:16;
 	tcp_seq		snd_nxt;
 	tcp_seq		rcv_nxt;
 	tcp_seq		iss;
@@ -958,7 +976,14 @@ void	hhook_run_tcp_est_in(struct tcpcb *tp,
 			    struct tcphdr *th, struct tcpopt *to);
 #endif
 
+#ifdef INET6
+int	 tcp6_input_with_port(struct mbuf **, int *, int, uint16_t);
+#endif
 int	 tcp_input(struct mbuf **, int *, int);
+#ifdef SOMIGRATION
+int	 tcpmig_input_with_port(struct mbuf **, int *, int, uint16_t, int, void *);
+#endif
+int	 tcp_input_with_port(struct mbuf **, int *, int, uint16_t);
 int	 tcp_autorcvbuf(struct mbuf *, struct tcphdr *, struct socket *,
 	    struct tcpcb *, int);
 void	 tcp_handle_wakeup(struct tcpcb *, struct socket *);
@@ -1024,7 +1049,7 @@ void	 tcp_setpersist(struct tcpcb *);
 void	 tcp_slowtimo(void);
 struct tcptemp *
 	 tcpip_maketemplate(struct inpcb *);
-void	 tcpip_fillheaders(struct inpcb *, void *, void *);
+void        tcpip_fillheaders(struct inpcb *, uint16_t, void *, void *);
 void	 tcp_timer_activate(struct tcpcb *, uint32_t, u_int);
 int	 tcp_timer_suspend(struct tcpcb *, uint32_t);
 void	 tcp_timers_unsuspend(struct tcpcb *, uint32_t);

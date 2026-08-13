@@ -2097,6 +2097,67 @@ carp_sc_state(struct carp_softc *sc)
 	}
 }
 
+
+#ifdef SOMIGRATION
+/*
+ * Force this CARP address to promote to MASTER for TCP migration.
+ */
+int
+tcpmig_carp_promote(struct ifaddr *ifa, int adj)
+{
+struct carp_softc *sc;
+
+sc = ifa->ifa_carp;
+if (sc == NULL)
+        return (1);
+
+#ifdef SMCP
+if (sc->sc_state == MASTER)
+        return (0);
+#endif
+
+carp_demote_adj(-adj, "somig promotion");
+
+CARP_LOCK(sc);
+CURVNET_SET(sc->sc_carpdev->if_vnet);
+carp_master_down_locked(sc, "somig promotion event");
+CURVNET_RESTORE();
+CARP_UNLOCK(sc);
+
+return (0);
+}
+
+/*
+ * Force this CARP address to demote to BACKUP.
+ */
+int
+tcpmig_carp_demote(struct ifaddr *ifa, int adj)
+{
+struct carp_softc *sc;
+
+sc = ifa->ifa_carp;
+if (sc == NULL)
+        return (1);
+
+CARP_LOCK(sc);
+callout_stop(&sc->sc_ad_tmo);
+carp_set_state(sc, BACKUP, "somig demotion event");
+carp_setrun(sc, 0);
+carp_delroute(sc);
+CARP_UNLOCK(sc);
+
+carp_demote_adj(adj, "somig demotion");
+return (0);
+}
+
+void
+tcpmig_carp_ad_adjust(struct ifaddr *ifa, int adj, char *reason)
+{
+(void)ifa;
+carp_demote_adj(adj, reason);
+}
+#endif
+
 static void
 carp_demote_adj(int adj, char *reason)
 {

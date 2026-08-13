@@ -147,5 +147,12 @@ union syncookie {
 	} flags;
 };
 
+
+#ifdef SOMIGRATION
+void syncache_free(struct syncache *);
+void syncache_insert(struct syncache *, struct syncache_head *);
+int syncache_respond(struct syncache *, const struct mbuf *, int);
+#endif
+
 #endif /* _KERNEL */
 #endif /* !_NETINET_TCP_SYNCACHE_H_ */

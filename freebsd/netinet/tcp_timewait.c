@@ -318,6 +318,7 @@ tcp_twstart(struct tcpcb *tp)
 	}
 
 	tw->snd_nxt = tp->snd_nxt;
+        tw->t_port = tp->t_port;
 	tw->rcv_nxt = tp->rcv_nxt;
 	tw->iss     = tp->iss;
 	tw->irs     = tp->irs;
@@ -580,7 +581,7 @@ tcp_twrespond(struct tcptw *tw, int flags)
 		hdrlen = sizeof(struct ip6_hdr) + sizeof(struct tcphdr);
 		ip6 = mtod(m, struct ip6_hdr *);
 		th = (struct tcphdr *)(ip6 + 1);
-		tcpip_fillheaders(inp, ip6, th);
+		tcpip_fillheaders(inp, tw->t_port, ip6, th);
 	}
 #endif
 #if defined(INET6) && defined(INET)
@@ -591,7 +592,7 @@ tcp_twrespond(struct tcptw *tw, int flags)
 		hdrlen = sizeof(struct tcpiphdr);
 		ip = mtod(m, struct ip *);
 		th = (struct tcphdr *)(ip + 1);
-		tcpip_fillheaders(inp, ip, th);
+		tcpip_fillheaders(inp, tw->t_port, ip, th);
 	}
 #endif
 	to.to_flags = 0;

@@ -52,6 +52,37 @@ typedef uint64_t so_gen_t;
 #ifdef _KERNEL
 #include <sys/caprights.h>
 #include <sys/sockopt.h>
+
+#ifdef SOMIGRATION
+#include <vm/uma.h>
+#include <sys/taskqueue.h>
+#endif
+
+#endif
+
+#ifdef SOMIGRATION
+
+#ifndef SOMIG_MAXNODE
+#define SOMIG_MAXNODE          8
+#endif
+
+#define SOMIG_V_MAJOR          1
+#define SOMIG_V_MINOR          0
+#define SOMIG_V_FEATURE        1
+
+#define SOMIG_DUP_ALL          0
+#define SOMIG_DUP_INHERIT      1
+
+#define SOMIG_ADDR_TUPLE_LOCAL     0
+#define SOMIG_ADDR_TUPLE_FOREIGN   1
+
+#define SOMIG_LISTEN_BACKLOG   5
+
+#define SOMIG_WAITOK           0
+#define SOMIG_NOWAIT           1
+
+#define SOMIG_THROTTLE_COUNT   5
+
 #endif
 
 struct vnet;
@@ -66,6 +97,165 @@ typedef	int so_upcall_t(struct socket *, void *, int);
 typedef	void so_dtor_t(struct socket *);
 
 struct socket;
+
+/*
+ * SOMIG structs
+ */
+#ifdef SOMIGRATION
+extern uma_zone_t somig_pkt_zone;
+
+#define	SOMIG_SO_NULL		0
+#define	SOMIG_SO_PENDING	1
+#define	SOMIG_SO_CONNECTED	2
+#define	SOMIG_SO_DISCONNECTED	3
+#define	SOMIG_SO_FREEING	4
+
+#define	SOMIG_CB_TCPCB		0
+#define	SOMIG_CB_INPCB		1
+#define	SOMIG_CB_CC		2
+
+/*
+ * SOMIG internal peer TAILQ entry
+ */
+#ifdef SOMIG_TIMING_DIAG_CLIENT
+struct somig_timing_entry {
+	uint32_t seq; 
+	uint32_t len;
+	uint32_t snd_ts;
+
+	TAILQ_ENTRY(somig_timing_entry) list;
+};
+TAILQ_HEAD(somig_timing_queue, somig_timing_entry);
+#endif
+#if defined(SOMIG_TIMING_DIAG_CLIENT) || defined(SOMIG_TIMING_DIAG)
+#define SOMIG_TIMING_BUCKET_COUNT   30
+#define SOMIG_TIMING_BUCKET_INTERVAL   100
+#endif
+
+#ifdef SMCP
+#define SMCP_FLAG_NORMAL    2
+#define SMCP_FLAG_KILL	    254
+#endif
+
+struct somig_pkt_data_syn {
+	struct mbuf *t_scm;
+	int t_syncookies;
+	int t_syncookiesonly;
+	void *t_sc;
+	void *t_sch;
+	uint16_t t_fsc;
+};
+
+#define SOMIG_PKT_FLAG_SPLIT_M1			0x00000001
+#define SOMIG_PKT_FLAG_SPLIT_M2			0x00000002
+
+struct somig_pkt_entry {
+	struct mbuf	*m;
+	int		offp;
+	uint32_t	gack;
+	uint32_t	seq;
+	uint32_t	ack;
+	int		thflags;
+	int		drop_hdrlen;
+	int		tlen;
+	int		sent;
+	int		rexmt;  /* Need to re-feed into TCP stack, SOMIG level flag */
+	int		flag;
+	uint16_t	port;	/* Record port in tcp_input_with_port call */
+	uint32_t	rej_count;  /* How many times this pkt gets rejected from stack */
+	uint32_t	snd_ts; /* Debugging use: ts at sending */
+	uint32_t	snd_off; /* PRI snd_off when receiving curr pkt */
+	void		*th;
+	void		*data;
+
+	TAILQ_ENTRY(somig_pkt_entry) list;
+};
+
+TAILQ_HEAD(somig_pkt_queue, somig_pkt_entry);
+
+
+/* Address Port are in NBO */
+struct somig_peer_entry {
+	uint8_t		id;
+	uint8_t		role;
+	uint8_t		state;
+	uint32_t	ip;		/* Peer Ctl addr */
+#ifndef SMCP
+	uint16_t	port;
+#endif
+#ifdef SMCP
+	void		*smcpcb;
+	struct socket	*hso;
+	uint32_t	p_addr;		/* JOIN queue use only */
+	uint16_t	p_port;		/* JOIN queue use only */
+#else
+	struct socket	*so;
+#endif
+
+	TAILQ_ENTRY(somig_peer_entry) list;
+};
+
+TAILQ_HEAD(somig_peer_queue, somig_peer_entry);
+
+#define		SOMIG_SEND_FLAG_REXMT	0x00000001
+
+struct somig_task_entry {
+	void		*ctl_blk;
+	struct socket	*so;		/* HSO */
+	struct mbuf	*m;
+	struct task	task;
+	struct somig_pkt_entry *spe;
+	uint32_t flag;
+	//struct timeout_task	task;
+
+	TAILQ_ENTRY(somig_task_entry) list;
+};
+
+TAILQ_HEAD(somig_task_queue, somig_task_entry);
+
+struct somig_func {
+#ifdef SMCP
+	int (*so_mig_connect)(void *, uint16_t v_major, 
+	    uint16_t v_minor, uint32_t v_feature);
+	int (*so_mig_sync)(void *);
+	int (*so_mig_migrate)(void *, uint32_t flag, uint32_t who);
+#else
+	int (*so_mig_connect)(struct socket *, uint16_t v_major, 
+	    uint16_t v_minor, uint32_t v_feature);
+	int (*so_mig_sync)(struct socket *so);
+	int (*so_mig_migrate)(struct socket *so, uint32_t flag, uint32_t who);
+#endif
+	int (*so_mig_join)(struct socket *head, struct socket *so, int role);
+	int (*so_mig_disconnect)(struct socket *so);
+	int (*so_mig_update_sooptions)(struct socket *so);
+	int (*so_mig_get_addrtuple)(struct socket *so, struct sockaddr *sa, 
+	    int which);
+	void (*so_mig_flushpkt)(struct socket *so);
+	void (*so_mig_taskqueue_thread)(void *s);
+	void (*so_mig_getcb)(struct socket *so, void *buf, int buf_len, int who, int *len);
+#ifdef SOMIG_FASTMIG
+	void (*so_mig_if_down)(struct socket *so);
+#endif
+#ifdef SMCP
+	int (*smcp_newcb)(void **, void *);
+	int (*smcp_freecb)(void **);
+	int (*smcp_bind)(void *, uint32_t, uint16_t, uint32_t, int);/* set id to 0 always*/
+	int (*smcp_listen)(void *);
+	void (*smcp_set_pentry)(void *, struct somig_peer_entry *);
+	int (*smcp_get_state)(void *);
+	void (*smcp_set_primary)(void *, uint32_t, uint16_t);
+	uint32_t (*smcp_get_so_laddr)(void *);
+	uint16_t (*smcp_get_so_lport)(void *);
+	uint32_t (*smcp_get_so_faddr)(void *);
+	uint16_t (*smcp_get_so_fport)(void *);
+	void (*smcp_set_laddr)(void *, uint32_t);
+	void (*smcp_set_faddr)(void *, uint32_t);
+	void (*smcp_inherit)(void *, void *);
+#endif
+};
+
+#endif
+
 
 enum socket_qstate {
 	SQ_NONE = 0,
@@ -183,6 +373,109 @@ struct socket {
 			int		sol_overcount;	/* (e) */
 		};
 	};
+	/*
+	 * Do not change the first variable below
+	 * uipc_socket.c: solisten_proto 
+	 * will bzero all variables after so_rcv
+	 * so_mig_id is used as the offset to prevent this.
+	 *
+	 */
+#ifdef SOMIGRATION
+		uint8_t				so_mig_id;
+		uint8_t				so_mig_role;
+		uint8_t				so_mig_virgin;
+		char				so_mig_token[129];
+		struct mtx			so_mig_lock;
+		uint32_t			so_mig_state;
+
+#ifdef SMCP
+		void				*smcpcb;
+		struct mtx			so_mig_delivery_lock;
+#else
+		struct socket			*so_mig_ctl;
+#endif
+		struct socket			*so_mig_hostso;
+		struct socket			*so_mig_head;
+		struct somig_peer_queue		so_mig_peer;
+		struct somig_peer_queue		so_mig_join;
+		/* Used on REPLICA to identify the packet source when output */
+		struct somig_peer_entry		*so_mig_inputpeer;
+		struct somig_peer_entry		*so_mig_pentry;
+#ifdef SOMIG_TASKQUEUE
+		/* Taskqueue for traffic duplication and broadcast */
+		struct thread			*so_mig_task_thread;
+		/* TailQ for storing any duplciation tasks used in taskqueue */
+		struct somig_task_queue		so_mig_tasks;
+		struct mtx			so_mig_task_lock;
+		int				so_mig_task_done;
+#endif
+		/*
+		 * Used only duing establishment. 
+		 */
+		int				so_mig_head_peer_size;
+		/* 
+		 * Counts only connected peers 
+		 * Inc when new connection established on CTL chan
+		 */
+		int				so_mig_peer_size;
+		/* 
+		 * Counts all potential peers
+		 * Bump up when new connection established on TCP 
+		 */
+		int				so_mig_total_size;
+		int				so_mig_id_seed;
+		int				so_mig_notifyfd;
+		uint32_t			so_mig_gack_full;
+		/* Address of PrimarySo (to client, in NBO) */
+		uint32_t			so_mig_primary_addr;
+		uint32_t			so_mig_local_ctl_addr;
+		/* Mbuf stored for incoming segment */
+		struct mbuf			*so_mig_pending_m;
+		int				so_mig_pending_tlen;
+		/* How many bytes consumed by the current pkt (RSO) */
+		int				so_mig_pkt_consumption;
+		/* Stored packets queue(for distributing to replicas */
+		/* rwlock is used to make sure the exclusive write to pkt queue */
+		struct mtx			so_mig_pktlock;
+		struct somig_pkt_queue		so_mig_pkt;
+		/* Total length buffered on pkt queue (RSO) */
+		int				so_mig_pkt_buffered;
+		/* Total length buffered on curr CtlSo (See tp->t_currctlso) */
+		int				so_mig_pkt_buffered_cso;
+		uint32_t			so_mig_unack;
+		/* CPU ID used by upper layer ISR */
+		int				so_mig_cli_cpu;
+		int				so_mig_smg_cpu;
+		/* stream id */
+		int				so_mig_sid;
+		/* host pid */
+		int				so_mig_pid;
+
+		/* PRIMARY only, throttle count */
+		int				so_throttle;
+
+		/* Last *UNSENT* packet ptr */
+		struct somig_pkt_entry *	so_mig_pkt_unsnd;
+
+		uint32_t			so_mig_pkt_counter;
+
+		/*
+		 * REPLICA only, rso wnd size
+		 */
+		int				so_mig_rsownd;
+		/*
+		 * SOMIG function call pointers
+		 */
+		struct somig_func		*so_mig_func;
+#ifdef SOMIG_TIMING_DIAG
+		/*
+		 * Replication channel RTT diag toggle
+		 */
+		int				so_mig_timing_diag;
+#endif
+#endif
+
+
 #ifdef LVS_TCPOPT_TOA
 	uint8_t so_toa[8];  /* lvs toa option */
 #endif
@@ -210,6 +503,13 @@ struct socket {
 #define	SS_ISCONFIRMING		0x0400	/* deciding to accept connection req */
 #define	SS_ISDISCONNECTED	0x2000	/* socket disconnected from peer */
 
+#ifdef SOMIGRATION
+#define SMGS_INIT               0x0001
+#define SMGS_LISTEN             0x0002
+#define SMGS_SYNC               0x0004
+#define SMGS_CONNECTED          0x0008
+#endif
+
 /*
  * Protocols can mark a socket as SS_PROTOREF to indicate that, following
  * pru_detach, they still want the socket to persist, and will free it
@@ -227,6 +527,28 @@ struct socket {
 #define	SOCK_UNLOCK(so)		mtx_unlock(&(so)->so_lock)
 #define	SOCK_LOCK_ASSERT(so)	mtx_assert(&(so)->so_lock, MA_OWNED)
 #define	SOCK_UNLOCK_ASSERT(so)	mtx_assert(&(so)->so_lock, MA_NOTOWNED)
+
+#ifdef SOMIGRATION
+#define SOMIG_MTX(so)                   (&(so)->so_mig_lock)
+#define SOMIG_LOCK(so)                  mtx_lock(&(so)->so_mig_lock)
+#define SOMIG_OWNED(so)                 mtx_owned(&(so)->so_mig_lock)
+#define SOMIG_UNLOCK(so)                mtx_unlock(&(so)->so_mig_lock)
+#define SOMIG_LOCK_ASSERT(so)           mtx_assert(&(so)->so_mig_lock, MA_OWNED)
+#define SOMIG_UNLOCK_ASSERT(so)         mtx_assert(&(so)->so_mig_lock, MA_NOTOWNED)
+
+#define SOMIG_PKT_MTX(so)               (&(so)->so_mig_pktlock)
+#define SOMIG_PKT_LOCK(so)              mtx_lock(&(so)->so_mig_pktlock)
+#define SOMIG_PKT_OWNED(so)             mtx_owned(&(so)->so_mig_pktlock)
+#define SOMIG_PKT_UNLOCK(so)            mtx_unlock(&(so)->so_mig_pktlock)
+#define SOMIG_PKT_LOCK_ASSERT(so)       mtx_assert(&(so)->so_mig_pktlock, MA_OWNED)
+#define SOMIG_PKT_UNLOCK_ASSERT(so)     mtx_assert(&(so)->so_mig_pktlock, MA_NOTOWNED)
+
+#ifdef SMCP
+#define SOMIG_DELIVERY_OWNED(so)        mtx_owned(&(so)->so_mig_delivery_lock)
+#define SOMIG_DELIVERY_LOCK(so)         mtx_lock(&(so)->so_mig_delivery_lock)
+#define SOMIG_DELIVERY_UNLOCK(so)       mtx_unlock(&(so)->so_mig_delivery_lock)
+#endif
+#endif
 
 #define	SOLISTENING(sol)	(((sol)->so_options & SO_ACCEPTCONN) != 0)
 #define	SOLISTEN_LOCK(sol)	do {					\
@@ -421,6 +743,9 @@ int	sobind(struct socket *so, struct sockaddr *nam, struct thread *td);
 int	sobindat(int fd, struct socket *so, struct sockaddr *nam,
 	    struct thread *td);
 int	soclose(struct socket *so);
+#ifdef SOMIGRATION
+int     somigclose(struct socket *so);
+#endif
 int	soconnect(struct socket *so, struct sockaddr *nam, struct thread *td);
 int	soconnectat(int fd, struct socket *so, struct sockaddr *nam,
 	    struct thread *td);
@@ -483,6 +808,41 @@ void	socantrcvmore(struct socket *so);
 void	socantrcvmore_locked(struct socket *so);
 void	socantsendmore(struct socket *so);
 void	socantsendmore_locked(struct socket *so);
+
+/* somig */
+#ifdef SOMIGRATION
+#define SMGTPRT(so, ...) somig_timeprint(__func__, __LINE__, (so), __VA_ARGS__)
+#ifdef SMCP
+void	somig_create(void **, struct socket *hso);
+#else
+void	somig_create(struct socket **aso, struct socket *hso);
+#endif
+int	somig_connect(struct socket *so, struct sockaddr *sa, struct thread *td,
+	    int wait);
+int	somig_connect_tuple(struct socket *so, struct socket *hso, uint32_t ip, 
+	    uint16_t port);
+
+int	somig_close(struct somig_peer_entry *peer);
+
+void	somig_disconn_hook(struct socket *so);
+
+void	somig_ctlso_newconn_hook(struct socket *head);
+int	somig_prso_newconn_hook(struct socket *head, struct socket *so, 
+	    int which);
+
+int	somig_init_replica(struct socket *so, struct thread *td);
+int	somig_disconnect_replica(struct socket *so);
+
+int	somig_add_peer_to_hostso(struct socket *hso, 
+	    struct somig_peer_entry *peer, int replace);
+int	somig_opcheck(struct socket *so, int op);
+
+uint8_t	somig_alloc_id(struct socket *head);
+void	somig_dup(struct socket *src, struct socket *dst, int mode);
+void	somig_timeprint(const char * func, int line, void *id, ...);
+
+#endif
+
 
 /*
  * Accept filter functions (duh).

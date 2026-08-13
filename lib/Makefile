@@ -178,6 +178,7 @@ HACK_EXTRA_FLAGS+=${EXTRA_FLAGS} $(ARCH_FLAGS)
 endif
 
 CFLAGS+= -DFSTACK
+CFLAGS+= -DSOMIGRATION -DSMCP -DPROTO_BATCHING
 
 ifdef FF_ZC_SEND
 CFLAGS+= -DFSTACK_ZC_SEND
@@ -482,6 +483,9 @@ NETINET_SRCS+=		\
 	tcp_timer.c	\
 	tcp_timewait.c	\
 	tcp_usrreq.c	\
+	smcp.c		\
+	tcp_migration.c	\
+	tcp_migration_mbuf.c	\
 	udp_usrreq.c	\
 	cc.c		\
 	cc_newreno.c    \

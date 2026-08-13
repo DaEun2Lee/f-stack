@@ -161,6 +161,19 @@ __FBSDID("$FreeBSD$");
 #include <compat/freebsd32/freebsd32.h>
 #endif
 
+#ifdef SOMIGRATION
+#include <machine/stdarg.h>
+
+#ifdef SOMIG_TASKQUEUE
+#include <sys/cpuset.h>
+#include <sys/_cpuset.h>
+#include <sys/unistd.h>
+#include <sys/sched.h>
+#include <sys/kthread.h>
+#endif
+
+#endif
+
 static int	soreceive_rcvoob(struct socket *so, struct uio *uio,
 		    int flags);
 static void	so_rdknl_lock(void *);
@@ -277,6 +290,9 @@ SYSCTL_NODE(_kern, KERN_IPC, ipc, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
  */
 static uma_zone_t socket_zone;
 int	maxsockets;
+#ifdef SOMIGRATION
+uma_zone_t somig_pkt_zone;
+#endif
 
 static void
 socket_zone_change(void *tag)
@@ -309,6 +325,10 @@ socket_init(void *tag)
 
 	socket_zone = uma_zcreate("socket", sizeof(struct socket), NULL, NULL,
 	    NULL, NULL, UMA_ALIGN_PTR, UMA_ZONE_NOFREE);
+#ifdef SOMIGRATION
+        somig_pkt_zone = uma_zcreate("somigpkt", sizeof(struct somig_pkt_entry),
+            NULL, NULL, NULL, NULL, UMA_ALIGN_PTR, UMA_ZONE_NOFREE);
+#endif
 	maxsockets = uma_zone_set_max(socket_zone, maxsockets);
 	uma_zone_set_warning(socket_zone, "kern.ipc.maxsockets limit reached");
 	EVENTHANDLER_REGISTER(maxsockets_change, socket_zone_change, NULL,
@@ -448,7 +468,59 @@ soalloc(struct vnet *vnet)
 #endif
 	mtx_unlock(&so_global_mtx);
 
-	return (so);
+#ifdef SOMIG_TIMING_DIAG_CLIENT
+        TAILQ_INIT(&so->so_timing_queue);
+#endif
+#ifdef SOMIGRATION
+#ifndef SMCP
+        so->so_mig_ctl = NULL;
+#endif
+        so->so_mig_hostso = NULL;
+        so->so_mig_head = NULL;
+        so->so_mig_pentry = NULL;
+        so->so_mig_virgin = 1;
+        so->so_mig_role = SOMIG_NONE;
+        so->so_mig_state = SMGS_INIT;
+        so->so_mig_peer_size = 0;
+        so->so_mig_id_seed = 1;
+        so->so_mig_id = 0;
+        so->so_mig_head_peer_size = 0;
+        so->so_mig_total_size = 0;
+        so->so_mig_primary_addr = 0;
+        so->so_mig_local_ctl_addr = 0;
+        so->so_mig_pending_m = NULL;
+        so->so_mig_pending_tlen = 0;
+        so->so_mig_gack_full = 0;
+        so->so_mig_pkt_buffered = 0;
+        so->so_mig_pkt_buffered_cso = 0;
+        so->so_mig_rsownd = 65700;
+        so->so_mig_sid = 0;
+        so->so_mig_pid = 0;
+        so->so_mig_pkt_consumption = 0;
+        so->so_mig_pkt_unsnd = NULL;
+        so->so_mig_pkt_counter = 0;
+        so->so_mig_unack = 0;
+        TAILQ_INIT(&so->so_mig_peer);
+        TAILQ_INIT(&so->so_mig_join);
+        TAILQ_INIT(&so->so_mig_pkt);
+        mtx_init(&so->so_mig_lock, "somig_mtx", NULL, MTX_DEF);
+        mtx_init(&so->so_mig_pktlock, "somig_pkt", NULL,
+            MTX_DEF | MTX_DUPOK);
+#ifdef SOMIG_TASKQUEUE
+        so->so_mig_task_done = 0;
+        TAILQ_INIT(&so->so_mig_tasks);
+        mtx_init(&so->so_mig_task_lock, "somig_task", NULL, MTX_SPIN);
+#endif
+#ifdef SMCP
+        mtx_init(&so->so_mig_delivery_lock, "somig_rsolk", NULL,
+            MTX_DEF | MTX_DUPOK);
+#endif
+#ifdef SOMIG_TIMING_DIAG
+        so->so_mig_timing_diag = 0;
+#endif
+#endif
+
+        return (so);
 }
 
 /*
@@ -495,6 +567,20 @@ sodealloc(struct socket *so)
 		SOCKBUF_LOCK_DESTROY(&so->so_rcv);
 	}
 	mtx_destroy(&so->so_lock);
+
+#ifdef SOMIGRATION
+        mtx_destroy(&so->so_mig_lock);
+        mtx_destroy(&so->so_mig_pktlock);
+#ifdef SOMIG_TASKQUEUE
+        mtx_destroy(&so->so_mig_task_lock);
+#endif
+#ifdef SMCP
+        mtx_destroy(&so->so_mig_delivery_lock);
+#endif
+#endif
+#ifdef SOMIG_TIMING_DIAG_CLIENT
+        /* Timing diagnostic queue cleanup is not implemented upstream. */
+#endif
 	uma_zfree(socket_zone, so);
 }
 
@@ -759,10 +845,27 @@ sonewconn(struct socket *head, int connstatus)
 	so->so_options = head->so_options & ~SO_ACCEPTCONN;
 	soref(head); /* A socket on (in)complete queue refs head. */
 	if (connstatus) {
+#ifdef SOMIGRATION
+                /*
+                 * 새 연결이 이미 완료된 상태라면 SOMIG 연결 처리를 한다.
+                 */
+                if ((head->so_mig_role == SOMIG_PRIMARY) ||
+                    (head->so_mig_role == SOMIG_REPLICA)) {
+                        panic("Shouldn't be called with connstatus != 0");
+                        somig_prso_newconn_hook(head, so,
+                            head->so_mig_role);
+                }
+#endif
 		TAILQ_INSERT_TAIL(&head->sol_comp, so, so_list);
 		so->so_qstate = SQ_COMP;
 		head->sol_qlen++;
 		solisten_wakeup(head);	/* unlocks */
+#ifdef SOMIGRATION
+#ifndef SMCP
+                if (head->so_mig_role == SOMIG_CTL)
+                        somig_ctlso_newconn_hook(head);
+#endif
+#endif
 	} else {
 		/*
 		 * Keep removing sockets from the head until there's room for
@@ -785,6 +888,24 @@ sonewconn(struct socket *head, int connstatus)
 			soabort(sp);
 			SOLISTEN_LOCK(head);
 		}
+#ifdef SOMIGRATION
+                /*
+                 * handshake 진행 중인 소켓을 SOMIG 동기화 대상으로 설정한다.
+                 */
+                if ((head->so_mig_role == SOMIG_PRIMARY) ||
+                    (head->so_mig_role == SOMIG_REPLICA)) {
+                        KASSERT(so->so_mig_state == SMGS_INIT,
+                            ("Wrong so_mig_state"));
+                        CTR4(KTR_SPARE5, "%s:%d: preparing head%p so%p",
+                            __func__, __LINE__, head, so);
+
+                        so->so_mig_head = head;
+                        so->so_mig_state = SMGS_SYNC;
+                        if (head->so_mig_role == SOMIG_REPLICA)
+                                somig_prso_newconn_hook(head, so,
+                                    head->so_mig_role);
+                }
+#endif
 		TAILQ_INSERT_TAIL(&head->sol_incomp, so, so_list);
 		so->so_qstate = SQ_INCOMP;
 		head->sol_incqlen++;
@@ -855,46 +976,63 @@ sopeeloff(struct socket *head)
 int
 sobind(struct socket *so, struct sockaddr *nam, struct thread *td)
 {
-	int error;
+        int error = 0;
 
-	CURVNET_SET(so->so_vnet);
-	error = (*so->so_proto->pr_usrreqs->pru_bind)(so, nam, td);
-	CURVNET_RESTORE();
-	return (error);
+        CURVNET_SET(so->so_vnet);
+#ifdef SOMIGRATION
+        if (so->so_mig_role == SOMIG_REPLICA) {
+                CURVNET_RESTORE();
+                return (error);
+        }
+#endif
+        error = (*so->so_proto->pr_usrreqs->pru_bind)(so, nam, td);
+        CURVNET_RESTORE();
+        return (error);
 }
 
 int
 sobindat(int fd, struct socket *so, struct sockaddr *nam, struct thread *td)
 {
-	int error;
+        int error;
 
-	CURVNET_SET(so->so_vnet);
-	error = (*so->so_proto->pr_usrreqs->pru_bindat)(fd, so, nam, td);
-	CURVNET_RESTORE();
-	return (error);
+        CURVNET_SET(so->so_vnet);
+#ifdef SOMIGRATION
+        if (so->so_mig_role == SOMIG_REPLICA) {
+                CURVNET_RESTORE();
+                return (0);
+        }
+#endif
+        error = (*so->so_proto->pr_usrreqs->pru_bindat)(fd, so, nam, td);
+        CURVNET_RESTORE();
+        return (error);
 }
 
-/*
- * solisten() transitions a socket from a non-listening state to a listening
- * state, but can also be used to update the listen queue depth on an
- * existing listen socket.  The protocol will call back into the sockets
- * layer using solisten_proto_check() and solisten_proto() to check and set
- * socket-layer listen state.  Call backs are used so that the protocol can
- * acquire both protocol and socket layer locks in whatever order is required
- * by the protocol.
- *
- * Protocol implementors are advised to hold the socket lock across the
- * socket-layer test and set to avoid races at the socket layer.
- */
 int
 solisten(struct socket *so, int backlog, struct thread *td)
 {
-	int error;
+        int error;
 
-	CURVNET_SET(so->so_vnet);
-	error = (*so->so_proto->pr_usrreqs->pru_listen)(so, backlog, td);
-	CURVNET_RESTORE();
-	return (error);
+        CURVNET_SET(so->so_vnet);
+#ifdef SOMIGRATION
+        if (so->so_mig_role == SOMIG_REPLICA) {
+                error = sbsetopt(so, SO_SNDBUF,
+                    SOMIG_SOCKBUF_SND_DEFAULT_SIZE);
+                if (error == 0)
+                        error = sbsetopt(so, SO_RCVBUF,
+                            SOMIG_SOCKBUF_RCV_DEFAULT_SIZE);
+                if (error == 0)
+                        error = somig_init_replica(so, td);
+        } else
+#endif
+                error = (*so->so_proto->pr_usrreqs->pru_listen)(
+                    so, backlog, td);
+
+#ifdef SOMIGRATION
+        if (error == 0 && so->so_mig_role != SOMIG_NONE)
+                so->so_mig_state = SMGS_LISTEN;
+#endif
+        CURVNET_RESTORE();
+        return (error);
 }
 
 int
@@ -942,8 +1080,13 @@ solisten_proto(struct socket *so, int backlog)
 	SOCKBUF_LOCK_DESTROY(&so->so_rcv);
 
 #ifdef INVARIANTS
-	bzero(&so->so_rcv,
-	    sizeof(struct socket) - offsetof(struct socket, so_rcv));
+#ifdef SOMIGRATION
+        bzero(&so->so_rcv, offsetof(struct socket, so_mig_id)
+            - offsetof(struct socket, so_rcv));
+#else
+        bzero(&so->so_rcv,
+            sizeof(struct socket) - offsetof(struct socket, so_rcv));
+#endif
 #endif
 
 	so->sol_sbrcv_lowat = sbrcv_lowat;
@@ -1032,6 +1175,32 @@ solisten_dequeue(struct socket *head, struct socket **ret, int flags)
 		return (error);
 	}
 	so = TAILQ_FIRST(&head->sol_comp);
+#ifdef SOMIGRATION
+        if (head->so_mig_role == SOMIG_REPLICA) {
+                /* Replica에서는 별도 패킷 전송을 하지 않는다. */
+        } else if (head->so_mig_role == SOMIG_PRIMARY) {
+                struct somig_pkt_entry *pkt;
+
+                SOMIG_PKT_LOCK(so);
+                if (!TAILQ_EMPTY(&so->so_mig_pkt)) {
+                        TAILQ_FOREACH(pkt, &so->so_mig_pkt, list) {
+                                pkt->sent = 0;
+                                pkt->gack = so->so_mig_gack_full;
+                        }
+                }
+                SOMIG_PKT_UNLOCK(so);
+
+#ifdef SOMIG_TASKQUEUE
+                thread_lock(so->so_mig_task_thread);
+                sched_prio(so->so_mig_task_thread, PI_NET);
+                sched_add(so->so_mig_task_thread, SRQ_BORING);
+                thread_unlock(so->so_mig_task_thread);
+#endif
+
+                (*so->so_mig_func->so_mig_flushpkt)(so);
+        }
+#endif
+
 	SOCK_LOCK(so);
 	KASSERT(so->so_qstate == SQ_COMP,
 	    ("%s: so %p not SQ_COMP", __func__, so));
@@ -1128,6 +1297,12 @@ sofree(struct socket *so)
 		    ("%s: so %p count %u", __func__, so, so->so_count));
 		so->so_count = 0;
 	}
+#ifdef SOMIG_TASKQUEUE
+        so->so_mig_task_done = 1;
+        if (so->so_mig_task_thread != NULL)
+                wakeup(so->so_mig_task_thread);
+#endif
+
 	if (SOLISTENING(so))
 		so->so_error = ECONNABORTED;
 	SOCK_UNLOCK(so);
@@ -1174,12 +1349,63 @@ sofree(struct socket *so)
  * prior to the ref count reaching zero.  The actual socket structure will
  * not be freed until the ref count reaches zero.
  */
+#ifdef SOMIGRATION
 int
 soclose(struct socket *so)
+{
+        struct somig_peer_entry *peer, *temp;
+        int error = 0;
+
+        if (so->so_mig_role == SOMIG_PRIMARY ||
+            so->so_mig_role == SOMIG_REPLICA) {
+#ifdef SOMIG_TASKQUEUE
+                if (so->so_mig_task_thread != NULL)
+                        so->so_mig_task_done = 1;
+#endif
+
+#ifdef SMCP
+                if (so->smcpcb != NULL) {
+                        CURVNET_SET(so->so_vnet);
+                        SOMIG_DELIVERY_LOCK(so);
+                        error =
+                            (*so->so_mig_func->smcp_freecb)(&so->smcpcb);
+                        SOMIG_DELIVERY_UNLOCK(so);
+                        CURVNET_RESTORE();
+                }
+#else
+                if (so->so_mig_ctl != NULL)
+                        error = somigclose(so->so_mig_ctl);
+#endif
+
+                if (so->so_mig_total_size > 0) {
+                        TAILQ_FOREACH_SAFE(peer, &so->so_mig_peer,
+                            list, temp) {
+                                if (peer == NULL ||
+                                    peer->state == SOMIG_SO_DISCONNECTED)
+                                        continue;
+                                somig_close(peer);
+                        }
+                }
+        }
+
+        error = somigclose(so);
+        return (error);
+}
+#endif
+
+int
+#ifdef SOMIGRATION
+somigclose(struct socket *so)
+#else
+soclose(struct socket *so)
+#endif
 {
 	struct accept_queue lqueue;
 	bool listening;
 	int error = 0;
+#ifdef SOMIGRATION
+        struct somig_pkt_entry *pkt, *tmp;
+#endif
 
 	KASSERT(!(so->so_state & SS_NOFDREF), ("soclose: SS_NOFDREF on enter"));
 
@@ -1210,10 +1436,32 @@ soclose(struct socket *so)
 	}
 
 drop:
+#ifdef SMCP
+        if (so->so_mig_role != SOMIG_NONE)
+                SOMIG_DELIVERY_LOCK(so);
+#endif
+
 	if (so->so_proto->pr_usrreqs->pru_close != NULL)
 		(*so->so_proto->pr_usrreqs->pru_close)(so);
 
-	SOCK_LOCK(so);
+
+        SOCK_LOCK(so);
+#ifdef SOMIGRATION
+        /* Clean SOMIG mbufs. */
+        if (so->so_mig_role != SOMIG_NONE) {
+                TAILQ_FOREACH_SAFE(pkt, &so->so_mig_pkt, list, tmp) {
+                        TAILQ_REMOVE(&so->so_mig_pkt, pkt, list);
+                        so->so_mig_pkt_buffered -= pkt->tlen;
+                        if (pkt->m != NULL)
+                                m_freem(pkt->m);
+                        uma_zfree(somig_pkt_zone, pkt);
+                }
+        }
+#ifdef SMCP
+        if (so->so_mig_role != SOMIG_NONE)
+                SOMIG_DELIVERY_UNLOCK(so);
+#endif
+#endif
 	if ((listening = (so->so_options & SO_ACCEPTCONN))) {
 		struct socket *sp;
 
@@ -1335,8 +1583,14 @@ soconnectat(int fd, struct socket *so, struct sockaddr *nam, struct thread *td)
 		 */
 		so->so_error = 0;
 		if (fd == AT_FDCWD) {
-			error = (*so->so_proto->pr_usrreqs->pru_connect)(so,
-			    nam, td);
+#ifdef SOMIGRATION
+                        if (so->so_mig_role == SOMIG_REPLICA)
+                                error = somig_init_replica(so, td);
+                        else
+#endif
+                                error =
+                                    (*so->so_proto->pr_usrreqs->pru_connect)(
+                                    so, nam, td);
 		} else {
 			error = (*so->so_proto->pr_usrreqs->pru_connectat)(fd,
 			    so, nam, td);
@@ -1368,7 +1622,12 @@ sodisconnect(struct socket *so)
 	if (so->so_state & SS_ISDISCONNECTING)
 		return (EALREADY);
 	VNET_SO_ASSERT(so);
-	error = (*so->so_proto->pr_usrreqs->pru_disconnect)(so);
+#ifdef SOMIGRATION
+        if (so->so_mig_role == SOMIG_REPLICA)
+                error = somig_disconnect_replica(so);
+        else
+#endif
+                error = (*so->so_proto->pr_usrreqs->pru_disconnect)(so);
 	return (error);
 }
 
@@ -2985,6 +3244,347 @@ so_setsockopt(struct socket *so, int level, int optname, void *optval,
 	return (sosetopt(so, &sopt));
 }
 
+#ifdef SOMIGRATION
+int
+somigsetopt(struct socket *so, struct sockopt *sopt, struct thread *td)
+{
+	int error, optval;
+	struct sockaddr* sa;
+#ifdef SMCP
+	uint32_t addr;
+	uint16_t port;
+#else
+	struct socket *newso;
+#endif
+	struct somig_peer_entry *peer;
+	struct somig_migopt mig;
+
+	CURVNET_SET(so->so_vnet);
+	if (sopt->sopt_level == SOL_SOCKET) {
+		if ((sopt->sopt_name != SO_MIG_LISTEN) &&
+		    (sopt->sopt_name != SO_MIG_MIGRATE)) {
+			error = getsockaddr(&sa, (struct sockaddr *)sopt->sopt_val, 
+			    sizeof(struct sockaddr));
+			if (error)
+				goto bad;
+		}
+
+		switch (sopt->sopt_name) {
+		case SO_MIG_MIGRATE:
+			error = somig_opcheck(so, SO_MIG_MIGRATE);
+			if (error)
+				goto bad;
+
+			error = sooptcopyin(sopt, &mig, sizeof mig, 
+			    sizeof mig);
+			if (error)
+				goto bad;
+
+			SMGTPRT(so, "User issued MIG to peer id %u with flag %u.", mig.node, mig.flag);
+
+			SOCK_LOCK(so);
+			
+			if (mig.flag & SOMIG_MIGRATION_FLAG_FORCE_FAIL) {
+				if (!TAILQ_EMPTY(&so->so_mig_peer)) {
+					panic("Forced failover\n");
+				} else {
+					error = EADDRNOTAVAIL;
+					SOCK_UNLOCK(so);
+					goto bad;
+				} 
+			}
+
+			TAILQ_FOREACH(peer, &so->so_mig_peer, list) {
+				if (peer->state != SOMIG_SO_CONNECTED)
+					continue;
+				if (peer->id != mig.node)
+					continue;
+				if (peer->role == SOMIG_REPLICA) {
+#ifdef SMCP
+					error = (*so->so_mig_func->so_mig_migrate)(
+						    peer->smcpcb, mig.flag, peer->id);
+#else
+					error = (*so->so_mig_func->so_mig_migrate)(
+						    peer->so, mig.flag, peer->id);
+#endif
+					if (error) {
+						printf("migration returns error %d\n", error);
+					} else {
+					    /*
+						if (mig.flag & SOMIG_MIGRATION_FLAG_CARP_DEMOTION) {
+							//SMGTPRT("Current node down.");
+							DELAY(500);
+							panic("SOMIG_MIGRATION_FLAG_TEST_PANIC");
+						}
+					    */
+					}
+				}
+				
+				peer->role = SOMIG_PRIMARY;
+				so->so_mig_role = SOMIG_REPLICA;
+				goto fo_done;
+			}
+
+			error = EADDRNOTAVAIL;
+			SOCK_UNLOCK(so);
+			goto bad;
+fo_done:
+#ifdef SOMIG_FASTMIG
+			(*so->so_mig_func->so_mig_if_down)(so);
+#endif
+			SOCK_UNLOCK(so);
+			break;
+#ifdef SMCP
+		case SO_MIG_PREBIND:
+			error = somig_opcheck(so, SO_MIG_PREBIND);
+			if (error)
+				goto bad;
+
+			SOCK_LOCK(so);
+			error = (*so->so_mig_func->smcp_newcb)(&so->smcpcb, so);
+			
+			addr = sa->sa_data[2] & 0xff;
+			addr |= (sa->sa_data[3] << 8) & 0xff00;
+			addr |= (sa->sa_data[4] << 16) & 0xff0000;
+			addr |= (sa->sa_data[5] << 24) & 0xff000000;
+
+			port = sa->sa_data[0] & 0xff;
+			port |= (sa->sa_data[1] << 8) & 0xff00;
+
+			(*so->so_mig_func->smcp_set_primary)(so->smcpcb, 
+			    ntohl(addr), ntohs(port));
+
+			SOCK_UNLOCK(so);
+			break;
+#endif
+		case SO_MIG_BIND:
+			error = somig_opcheck(so, SO_MIG_BIND);
+			if (error)
+				goto bad;
+
+#ifndef SMCP
+			SOCK_LOCK(so);
+			if (so->so_mig_ctl != NULL) {
+				error = EADDRINUSE;
+				SOCK_UNLOCK(so);
+				goto bad;
+			}
+			
+			SOCK_UNLOCK(so);
+
+			error = socreate(AF_INET, &so->so_mig_ctl, 
+				    SOCK_STREAM, 0, td->td_ucred, td);
+#endif
+			if (error != 0) {
+				goto bad;
+			}
+#ifndef SMCP
+			SOCK_LOCK(so->so_mig_ctl);
+			so->so_mig_ctl->so_mig_role = SOMIG_CTL;
+			so->so_mig_ctl->so_mig_hostso = so;
+			so->so_mig_ctl->so_options |= SO_REUSEADDR;
+			so->so_mig_ctl->so_options |= SO_REUSEPORT;
+			SOCK_UNLOCK(so->so_mig_ctl);
+			(void)(*so->so_mig_func->so_mig_update_sooptions)
+			    (so->so_mig_ctl);
+#endif
+
+			so->so_mig_local_ctl_addr = sa->sa_data[2] & 
+			    0xff;
+			so->so_mig_local_ctl_addr |= (sa->sa_data[3] << 8) &
+			    0xff00;
+			so->so_mig_local_ctl_addr |= (sa->sa_data[4] << 16) &
+			    0xff0000;
+			so->so_mig_local_ctl_addr |= (sa->sa_data[5] << 24) &
+			    0xff000000;
+
+#ifdef SMCP
+			/* At this moment if so is not set in inp, we set it to
+			 * prevent the null accessing in find_addr_map */
+			if (sotoinpcb(so)->inp_socket == NULL) {
+				sotoinpcb(so)->inp_socket = so;
+			}
+			/* For SMCP, we only need to update our addr mapping */
+			(void)(*so->so_mig_func->smcp_bind)(
+			    so->smcpcb, 0, 0, ntohl(so->so_mig_local_ctl_addr), 1);
+#else
+			error = sobind(so->so_mig_ctl, sa, td);
+#endif
+			if (error != 0) {
+				goto bad;
+			}
+			break;
+		case SO_MIG_LISTEN:
+			error = somig_opcheck(so, SO_MIG_LISTEN);
+			if (error)
+				goto bad;
+
+			SOCK_LOCK(so);
+#ifdef SMCP
+			if (so->smcpcb == NULL) {
+				error = EINVAL;
+				goto bad;
+			}
+#else
+			if (so->so_mig_ctl == NULL) {
+				error = EINVAL;
+				goto bad;
+			}
+#endif
+			SOCK_UNLOCK(so);
+
+#ifndef SMCP
+			if (so->so_mig_ctl->so_mig_role != SOMIG_CTL) {
+				error = ESOCKTNOSUPPORT;
+				goto bad;
+			}
+#endif
+
+			error = sooptcopyin(sopt, &optval, sizeof optval, 
+			    sizeof optval);
+			if (error)
+				goto bad;
+
+			if (optval == 1) {
+#ifdef SMCP
+				(void)(*so->so_mig_func->smcp_listen)(so->smcpcb);
+#else
+				error = solisten(so->so_mig_ctl, 
+				    SOMIG_MAXNODE, td);
+#endif
+			} else
+				panic("TODO: implement listen off");
+			break;
+		case SO_MIG_CONNECT:
+			error = somig_opcheck(so, SO_MIG_CONNECT);
+			if (error)
+				goto bad;
+
+#ifdef SMCP
+			if (so->smcpcb == NULL) {
+#else
+			if (so->so_mig_ctl == NULL) {
+#endif
+				error = EINVAL;
+				goto bad;
+			}
+
+#ifndef SMCP
+			error = socreate(AF_INET, &newso, SOCK_STREAM, 0,
+				    td->td_ucred, td);
+			if (error != 0) {
+				goto bad;
+			}
+
+			newso->so_mig_role = SOMIG_CTL;
+			newso->so_mig_hostso = so;
+			newso->so_options |= SO_REUSEADDR;
+			newso->so_options |= SO_REUSEPORT;
+			
+			(void)(*newso->so_mig_func->so_mig_update_sooptions)(newso);
+			/*
+			if (newso->so_proto->pr_ctloutput != NULL) {
+				(void)(*newso->so_proto->pr_ctloutput)(newso, sopt);
+			}*/
+
+			error = somig_connect(newso, sa, td, SOMIG_WAITOK);
+			if (error != 0) {
+				/* newso was freed in somig_connect */
+				goto bad;
+			}
+#endif
+			/* 
+			 * User can only start connection from replica to
+			 * primary 
+			 */
+			peer = (struct somig_peer_entry *)malloc(sizeof(struct somig_peer_entry),
+			    M_TEMP, M_NOWAIT | M_ZERO);
+#ifdef SMCP
+			error = (*so->so_mig_func->smcp_newcb)(&peer->smcpcb, so);
+			if (error != 0) {
+				free(peer, M_TEMP);
+				goto bad;
+			}
+#else
+			peer->so = newso;
+#endif
+
+			/* CB/CtlSo created  */
+			peer->role = SOMIG_PRIMARY;
+			peer->state = SOMIG_SO_PENDING;
+#ifndef SMCP
+			peer->ip = ((struct sockaddr_in *)sa)->sin_addr.s_addr;
+			peer->port = ((struct sockaddr_in *)sa)->sin_port;
+#endif
+
+#ifdef SMCP
+			peer->ip = ((struct sockaddr_in *)sa)->sin_addr.s_addr;
+			peer->hso = so;
+			(void)(*so->so_mig_func->smcp_inherit)(peer->smcpcb, so->smcpcb);
+			(void)(*so->so_mig_func->smcp_set_pentry)(peer->smcpcb, peer);
+			(void)(*so->so_mig_func->smcp_set_faddr)(peer->smcpcb, ntohl(peer->ip));
+			(void)(*so->so_mig_func->smcp_bind)(
+			    peer->smcpcb, 0, 0, ntohl(so->so_mig_local_ctl_addr), 1);
+#else
+			newso->so_mig_pentry = peer;
+#endif
+			somig_add_peer_to_hostso(so, peer, 0);
+
+#ifdef SMCP
+			(*so->so_mig_func->so_mig_connect)(peer->smcpcb,
+			    SOMIG_V_MAJOR, SOMIG_V_MINOR, SOMIG_V_FEATURE);
+
+			SOCK_LOCK(so);
+			printf("somcnt: Sleep on %p so %p\n", &peer->state, so);
+			while ((peer->state == SOMIG_SO_PENDING) &&
+				((*so->so_mig_func->smcp_get_state)(so->smcpcb)) != SMCP_FLAG_NORMAL &&
+				((*so->so_mig_func->smcp_get_state)(so->smcpcb)) != SMCP_FLAG_KILL) {
+				error = msleep(&peer->state, &so->so_lock,
+				    PSOCK | PCATCH, "somcnt", 0);
+				if (error != 0)
+					break;
+			}
+			SOCK_UNLOCK(so);
+			printf("somig connected %p\n", so);
+
+			if (((*so->so_mig_func->smcp_get_state)(so->smcpcb)) == SMCP_FLAG_KILL) {
+				error = ECONNABORTED;
+				goto bad;
+			}
+#else
+			(*so->so_mig_func->so_mig_connect)(newso, 
+			    SOMIG_V_MAJOR, SOMIG_V_MINOR, SOMIG_V_FEATURE);
+			SOCK_LOCK(newso);
+			while ((peer->state == SOMIG_SO_PENDING) &&
+			    newso->so_error == 0) {
+				error = msleep(&peer->state, &newso->so_lock,
+				    PSOCK | PCATCH, "somcnt", 0);
+				if (error != 0) {
+					break;
+				}
+			}
+			SOCK_UNLOCK(newso);
+#endif
+
+			break;
+		default:
+			CURVNET_RESTORE();
+			goto regular;
+		}
+	} else {
+		CURVNET_RESTORE();
+		goto regular;
+	}
+
+bad:
+	CURVNET_RESTORE();
+	return (error);
+regular:
+	return (sosetopt(so, sopt));
+}
+#endif
+
+
 int
 sosetopt(struct socket *so, struct sockopt *sopt)
 {
@@ -2993,6 +3593,9 @@ sosetopt(struct socket *so, struct sockopt *sopt)
 	struct	timeval tv;
 	sbintime_t val;
 	uint32_t val32;
+#ifdef SOMIGRATION
+        char                    str[129];
+#endif
 #ifdef MAC
 	struct mac extmac;
 #endif
@@ -3030,6 +3633,65 @@ sosetopt(struct socket *so, struct sockopt *sopt)
 				so->so_options &= ~SO_LINGER;
 			SOCK_UNLOCK(so);
 			break;
+
+#ifdef SOMIGRATION
+		case SO_MIG_ROLE:
+			error = sooptcopyin(sopt, &optval, sizeof optval, 
+			    sizeof optval);
+			if (error)
+				goto bad;
+			if (optval > SOMIG_PRIMARY || optval < SOMIG_NONE) {
+				error = EINVAL;
+				goto bad;
+			}
+			SOCK_LOCK(so);
+			if (!TAILQ_EMPTY(&so->so_mig_peer)) {
+				SOCK_UNLOCK(so);
+				error = EISCONN;
+				goto bad;
+			}
+			so->so_mig_role = optval;
+
+			SOCK_UNLOCK(so);
+			break;
+		case SO_MIG_ID:
+			error = sooptcopyin(sopt, &optval, sizeof optval, 
+			    sizeof optval);
+			if (error)
+				goto bad;
+			if (optval > (((uint8_t)0)-1) || optval < 0) {
+				error = EINVAL;
+				goto bad;
+			}
+			SOCK_LOCK(so);
+			so->so_mig_id = optval;
+			SOCK_UNLOCK(so);
+			break;
+		case SO_MIG_SIZE:
+			//RO state, do nothing
+			break;
+		case SO_MIG_TOKEN:
+			error = sooptcopyin(sopt, str, (sizeof str)-1, 0);
+			if (error)
+				goto bad;
+			str[128] = 0;
+			SOCK_LOCK(so);
+			memcpy(so->so_mig_token, str, sizeof str);
+			SOCK_UNLOCK(so);
+			break;
+#ifdef SOMIG_TIMING_DIAG
+		case SO_MIG_TIMING_DIAG:
+			error = sooptcopyin(sopt, &optval, sizeof optval, 
+			    sizeof optval);
+			if (error)
+				goto bad;
+			SOCK_LOCK(so);
+			so->so_mig_timing_diag = (optval != 0);
+			SOCK_UNLOCK(so);
+			break;
+#endif
+#endif
+
 
 		case SO_DEBUG:
 		case SO_KEEPALIVE:
@@ -3224,6 +3886,12 @@ sogetopt(struct socket *so, struct sockopt *sopt)
 	int	error, optval;
 	struct	linger l;
 	struct	timeval tv;
+#ifdef SOMIGRATION
+        char buffer[1024];
+        char str[129];
+        int tmp, len;
+        struct somig_peer_entry *pe;
+#endif
 #ifdef MAC
 	struct mac extmac;
 #endif
@@ -3250,6 +3918,104 @@ sogetopt(struct socket *so, struct sockopt *sopt)
 			SOCK_UNLOCK(so);
 			error = sooptcopyout(sopt, &l, sizeof l);
 			break;
+
+#ifdef SOMIGRATION
+		case SO_MIG_ROLE:
+			SOCK_LOCK(so);
+			optval = so->so_mig_role;
+			SOCK_UNLOCK(so);
+			error = sooptcopyout(sopt, &optval, sizeof optval);
+			break;
+		case SO_MIG_ID:
+			SOCK_LOCK(so);
+			optval = so->so_mig_id;
+			SOCK_UNLOCK(so);
+			error = sooptcopyout(sopt, &optval, sizeof optval);
+			break;
+		case SO_MIG_SIZE:
+			SOCK_LOCK(so);
+			optval = so->so_mig_peer_size;
+			SOCK_UNLOCK(so);
+			error = sooptcopyout(sopt, &optval, sizeof optval);
+			break;
+		case SO_MIG_TOKEN:
+			SOCK_LOCK(so);
+			memcpy(str, so->so_mig_token, sizeof(so->so_mig_token));
+			SOCK_UNLOCK(so);
+			error = sooptcopyout(sopt, &str, sizeof str);
+			break;
+		case SO_MIG_DEBUG:
+			printf("*******SOMIG DEBUG*******\n");
+			printf("so: %p\n", so);
+			printf("id: %u\n", so->so_mig_id);
+			printf("role: %u\n", so->so_mig_role);
+			if (so->so_mig_total_size <= 0) 
+				goto prt_done;
+			printf("virginity: %u\n", so->so_mig_virgin);
+			printf("peer_total: %d\n", so->so_mig_total_size);
+			tmp = 0;
+			TAILQ_FOREACH(pe, &so->so_mig_peer, list)
+				tmp++;
+			printf("peer_total_real: %d\n", tmp);
+			printf("peer_connected: %d\n", so->so_mig_peer_size);
+			tmp = 0;
+			TAILQ_FOREACH(pe, &so->so_mig_peer, list) {
+				if (pe->state == SOMIG_SO_CONNECTED)
+					tmp++;
+			}
+			printf("peer_connected_real %d\n", tmp);
+			printf("*************************\n");
+			printf("      <peer list>\n");
+			TAILQ_FOREACH(pe, &so->so_mig_peer, list) {
+				printf("*************************\n");
+				printf("id: %d\n", pe->id);
+				printf("role: %d\n", pe->role);
+				printf("state: %d\n", pe->state);
+#ifndef SMCP
+				printf("so: %p\n", pe->so);
+#endif
+			}
+prt_done:
+			printf("*************************\n");
+			optval = 0;
+			error = sooptcopyout(sopt, &optval, sizeof optval);
+			break;
+		case SO_MIG_DUMP_CB:
+			error = copyin(sopt->sopt_val, &tmp, sizeof(uint32_t));
+			if (error) 
+				break;
+			SOCK_LOCK(so);
+			(*so->so_mig_func->so_mig_getcb)(so, buffer, 
+				    sizeof buffer, tmp, &len); 
+			SOCK_UNLOCK(so);
+			if (len > sizeof buffer) {
+				error = ERANGE;
+				break;
+			}
+			error = sooptcopyout(sopt, buffer, len);
+			break;
+		case SO_MIG_BIND:
+			panic("NOT IMPL'D");
+			break;
+		case SO_MIG_LISTEN:
+			panic("NOT IMPL'D");
+			break;
+		case SO_MIG_CONNECT:
+			panic("NOT IMPL'D");
+			break;
+		case SO_MIG_MIGRATE:
+			panic("NOT IMPL'D");
+			break;
+#ifdef SOMIG_TIMING_DIAG
+		case SO_MIG_TIMING_DIAG:
+			SOCK_LOCK(so);
+			optval = (so->so_mig_timing_diag != 0);
+			SOCK_UNLOCK(so);
+			error = sooptcopyout(sopt, &optval, sizeof optval);
+			break;
+#endif
+#endif
+
 
 		case SO_USELOOPBACK:
 		case SO_DONTROUTE:
@@ -4415,3 +5181,732 @@ so_unlock(struct socket *so)
 
 	SOCK_UNLOCK(so);
 }
+
+#ifdef SOMIGRATION
+#ifdef SMCP
+void 
+somig_create(void **cb, struct socket *hso)
+{
+	int error;
+
+	error = (*hso->so_mig_func->smcp_newcb)(cb, hso); 
+	if (error)
+		goto bad;
+
+	return;
+bad:
+	*cb = NULL;
+}
+#else
+void
+somig_create(struct socket **aso, struct socket *hso)
+{
+	struct protosw *prp;
+	struct socket *so;
+	int error, dom, type, proto, fibnum;
+	struct ucred *cred;
+
+	dom = AF_INET;
+	type = SOCK_STREAM;
+	proto = 0;
+	cred = hso->so_cred;
+	fibnum = hso->so_fibnum;
+
+	if (proto)
+		prp = pffindproto(dom, proto, type);
+	else
+		prp = pffindtype(dom, type);
+
+	if (prp == NULL) {
+		/* No support for domain. */
+		if (pffinddomain(dom) == NULL)
+			goto bad;
+		/* No support for socket type. */
+		if (proto == 0 && type != 0)
+			goto bad;
+		goto bad;
+	}
+	if (prp->pr_usrreqs->pru_attach == NULL ||
+	    prp->pr_usrreqs->pru_attach == pru_attach_notsupp)
+		goto bad;
+
+	if (prison_check_af(cred, prp->pr_domain->dom_family) != 0)
+		goto bad;
+
+	if (prp->pr_type != type)
+		goto bad;
+	so = soalloc(CRED_TO_VNET(cred));
+	if (so == NULL)
+		goto bad;
+
+	so->so_type = type;
+	so->so_cred = crhold(cred);
+	if ((prp->pr_domain->dom_family == PF_INET) ||
+	    (prp->pr_domain->dom_family == PF_INET6) ||
+	    (prp->pr_domain->dom_family == PF_ROUTE))
+		so->so_fibnum = fibnum;
+	else
+		so->so_fibnum = 0;
+	so->so_proto = prp;
+#ifdef MAC
+	mac_socket_create(cred, so);
+#endif
+	knlist_init(&so->so_rdsel.si_note, so, so_rdknl_lock, so_rdknl_unlock,
+	    so_rdknl_assert_lock);
+	knlist_init(&so->so_wrsel.si_note, so, so_wrknl_lock, so_wrknl_unlock,
+	    so_wrknl_assert_lock);
+	/*
+	 * Auto-sizing of socket buffers is managed by the protocols and
+	 * the appropriate flags must be set in the pru_attach function.
+	 */
+	CURVNET_SET(so->so_vnet);
+	error = (*prp->pr_usrreqs->pru_attach)(so, proto, NULL);
+	CURVNET_RESTORE();
+	if (error) {
+		sodealloc(so);
+		goto bad;
+	}
+
+	soref(so);
+	*aso = so;
+
+	return;
+
+bad:
+	panic("We need to handle this");
+}
+#endif
+
+/*
+ * Connect to a replica over [TCP] layer
+ * For somig_connect_tuple, the parameter ip/port is the dest replica.
+ */
+int
+somig_connect(struct socket *so, struct sockaddr *sa, struct thread *td, 
+    int wait) 
+{
+#ifdef SMCP
+	return (0);
+#endif
+	int error = 0, interrupted = 0;
+
+	KASSERT(so != NULL, ("Null So"));
+	KASSERT(sa != NULL, ("Null sa"));
+
+	error = soconnect(so, sa, td);
+	if (error != 0) {
+		sofree(so);
+		goto bad;
+	}
+
+	if (wait == SOMIG_WAITOK) {
+		SOCK_LOCK(so);
+		while ((so->so_state & SS_ISCONNECTING) && so->so_error == 0) {
+			error = msleep(&so->so_timeo, &so->so_lock, 
+			    PSOCK | PCATCH, "connec", 0);
+			if (error != 0) {
+				if (error == EINTR || error == ERESTART)
+					interrupted = 1;
+				break;
+			}
+		}
+		if (error == 0) {
+			error = so->so_error;
+			if (error != 0) {
+				printf("%s so error %d\n", __func__, error);
+			}
+			so->so_error = 0;
+		}
+		SOCK_UNLOCK(so);
+
+		if (!interrupted)
+			so->so_state &= ~SS_ISCONNECTING;
+		
+		KASSERT(so->so_state & SS_ISCONNECTED, ("SO isn't connected"));
+	}
+bad:
+	return (error);
+}
+
+int
+somig_connect_tuple(struct socket *so, struct socket *hso, uint32_t ip, 
+    uint16_t port)
+{
+#ifdef SMCP
+	return (0);
+#endif
+	int error;
+	struct sockaddr nam;
+	/* dummy td only filled with ucred */
+	struct thread td;
+
+	KASSERT(so != NULL, ("%s[%d]: NULL hostso", __func__, __LINE__));
+	KASSERT(so->so_mig_role != SOMIG_NONE, ("%s[%d]: None SOMIG so",
+	    __func__, __LINE__));
+	
+	nam.sa_len = sizeof(struct sockaddr_in);
+	nam.sa_family = AF_INET;
+	/* NBO */
+	/* Port */
+	nam.sa_data[0] = port & 0xff;
+	nam.sa_data[1] = (port>>8) & 0xff;
+	/* IP */
+	nam.sa_data[2] = ip & 0xff;
+	nam.sa_data[3] = (ip>>8) & 0xff;
+	nam.sa_data[4] = (ip>>16) & 0xff;
+	nam.sa_data[5] = (ip>>24) & 0xff;
+	bzero(&nam.sa_data[6], 8); 
+
+	td.td_ucred = hso->so_cred;
+
+	error = somig_connect(so, &nam, &td, SOMIG_NOWAIT);
+	if (error) {
+		printf("%s:%d: soconnect returned error %d\n",
+		    __func__, __LINE__, error);
+		panic("We need to handle this");
+	}
+
+	return (error);
+}
+
+/*
+ * Close the socket use for TCPMIG layer, update the peer state, and decrese 
+ * the peer counter. After the connection termination, remove peer from list.
+ */
+int
+somig_close(struct somig_peer_entry *peer)
+{
+	int error = 0;
+#ifndef SMCP
+	struct socket		*so;
+#endif
+	int pstate;
+	struct socket		*hso;
+
+	KASSERT(peer != NULL, ("Null peer"));
+
+#ifdef SMCP
+	hso = peer->hso;
+#else
+	so = peer->so;
+	KASSERT(so != NULL, ("Null So"));
+	KASSERT(so->so_mig_role == SOMIG_CTL, ("Called by Non CtlSo"));
+	hso = so->so_mig_hostso;
+#endif
+
+	pstate = peer->state;
+	if (peer->state == SOMIG_SO_DISCONNECTED) 
+		goto clean;
+
+	peer->state = SOMIG_SO_DISCONNECTED;
+	SOCK_LOCK(hso);
+	hso->so_mig_peer_size--;
+	SOCK_UNLOCK(hso);
+
+clean:
+#ifdef SMCP
+	if (pstate != SOMIG_SO_FREEING) {
+		CURVNET_SET(hso->so_vnet);
+		(*hso->so_mig_func->smcp_freecb)(&peer->smcpcb);
+		CURVNET_RESTORE();
+	}
+#else
+	somigclose(so);
+#endif
+	
+	SOCK_LOCK(hso);
+	TAILQ_REMOVE(&hso->so_mig_peer, peer, list);
+	hso->so_mig_total_size--;
+	free(peer, M_TEMP);
+	SOCK_UNLOCK(hso);
+	return (error);
+}
+
+/*
+ * Properly initialize SOMIG for this new socket and bcast the conn info to 
+ * all replicas for connection.
+ */
+int
+somig_prso_newconn_hook(struct socket *head, struct socket *so, int which)
+{
+	int error;
+	struct sockaddr sa;
+#ifndef SMCP
+	struct socket *ctlso;
+#endif
+	/* dummy td only filled with ucred */
+	struct thread td;
+#ifdef SOMIG_TASKQUEUE
+	cpuset_t cpuset;
+#endif
+
+	KASSERT(head->so_mig_role == which, ("Role of head is not same as para"));
+	KASSERT(so != NULL, ("NewSo is NULL"));
+	KASSERT(((which == SOMIG_PRIMARY) || (which == SOMIG_REPLICA)), 
+	    ("Called by Non-PRI/REP So"));
+#ifdef SMCP
+	KASSERT(so->smcpcb == NULL, ("smcp is NOT null"));
+#else
+	KASSERT(so->so_mig_ctl == NULL, ("CtlSo is NOT null"));
+#endif
+
+	td.td_ucred = so->so_cred;
+	
+	/* Turn on somig */
+	so->so_mig_id = 0; //somig_alloc_id(head);
+	so->so_mig_role = which;
+	so->so_mig_virgin = 1;
+	so->so_mig_head_peer_size = head->so_mig_peer_size;
+
+#ifdef SMCP
+	error = (*so->so_mig_func->smcp_newcb)(&so->smcpcb, so);
+#else
+	somig_create(&so->so_mig_ctl, so);
+	ctlso = so->so_mig_ctl;
+
+	SOCK_LOCK(ctlso);
+	ctlso->so_mig_role = SOMIG_CTL;
+	ctlso->so_mig_hostso = so;
+	ctlso->so_options |= SO_REUSEADDR;
+	ctlso->so_options |= SO_REUSEPORT;
+	SOCK_UNLOCK(ctlso);
+	(void)(*so->so_mig_func->so_mig_update_sooptions)(ctlso);
+#endif
+
+	/* Copy user setting */
+	somig_dup(head, so, SOMIG_DUP_INHERIT);
+
+	sa.sa_len = sizeof(struct sockaddr_in);
+	sa.sa_family = AF_INET;
+
+	/* Get PRIMARY CtlSo's address tuple */
+	/*
+	error = (*so->so_mig_func->so_mig_get_addrtuple)
+	    (head->so_mig_ctl, &sa, SOMIG_ADDR_TUPLE_LOCAL);
+	if (error) {
+		printf("%s: %d: cannot get addr tuple\n", __func__, __LINE__);
+		panic("Cannot get addr tuple");
+	}
+	*/
+	sa.sa_data[2] = head->so_mig_local_ctl_addr & 0xff;
+	sa.sa_data[3] = (head->so_mig_local_ctl_addr>>8) & 0xff;
+	sa.sa_data[4] = (head->so_mig_local_ctl_addr>>16) & 0xff;
+	sa.sa_data[5] = (head->so_mig_local_ctl_addr>>24) & 0xff;
+	/* Port */
+	/* As we don't have specific port number, use 0 and let OS alloc */
+	sa.sa_data[0] = 0;
+	sa.sa_data[1] = 0;
+	bzero(&sa.sa_data[6], 8);
+
+	if (which == SOMIG_REPLICA) {
+		so->so_options &= SO_NEEDSYNC;
+	}
+
+	CURVNET_SET(so->so_vnet);
+	/* Bind */
+#ifdef SMCP
+	/*
+	 * New established socket -> use peer ip/port
+	 */
+	so->so_mig_local_ctl_addr = head->so_mig_local_ctl_addr;
+	error = (*so->so_mig_func->smcp_bind)(so->smcpcb, 
+		    (*so->so_mig_func->smcp_get_so_faddr)(so),
+		    (*so->so_mig_func->smcp_get_so_fport)(so),
+		    ntohl(head->so_mig_local_ctl_addr), 0);
+	if (error) {
+		printf("bind error %d\n", error);
+		panic("bind error see errno above");
+	}
+	error = (*so->so_mig_func->smcp_listen)(so->smcpcb);
+	if (error) {
+		printf("listen error %d\n", error);
+		panic("listen error see errno above");
+	}
+#else
+	error = (*ctlso->so_proto->pr_usrreqs->pru_bind)(ctlso, &sa, &td);
+	if (error) {
+		printf("bind error %d\n", error);
+		panic("bind error see errno above");
+	}
+	/* Listen */
+	error = solisten(ctlso, SOMIG_MAXNODE, &td);
+	if (error) {
+		printf("listen error %d\n", error);
+		panic("listen error see errno above");
+	}
+#endif
+	CURVNET_RESTORE();
+
+	if (which == SOMIG_PRIMARY) {
+#ifdef SOMIG_TASKQUEUE
+		/* Initialize taskqueue */
+		if (so->so_mig_role == SOMIG_PRIMARY && so->so_mig_task_thread == NULL) {
+			CTR1(KTR_SPARE5, "Adding new kthread %p", so);
+			error = kthread_add(so->so_mig_func->so_mig_taskqueue_thread,
+			    so, NULL, &so->so_mig_task_thread, RFSTOPPED, 0,
+			    "somigtq");
+			if (error)
+				printf("Failed to start kernel thread for taskqueue\n");
+
+			CPU_SETOF(2, &cpuset);
+			CPU_SET(4, &cpuset);
+			error = cpuset_setthread(so->so_mig_task_thread->td_tid, &cpuset);
+			if (error)
+				printf("Failed to set cpu affinity for taskqueue kthr\n");
+
+			//thread_lock(so->so_mig_task_thread);
+			//sched_prio(so->so_mig_task_thread, PI_NET);
+			//sched_add(so->so_mig_task_thread, SRQ_BORING);
+			//thread_unlock(so->so_mig_task_thread);
+		}
+#endif
+		CTR1(KTR_SPARE5, "%d: sending join to replica", __LINE__);
+		error = (*so->so_mig_func->so_mig_join)(head, so, which);
+		if (error) {
+			printf("Join error %d\n", error);
+			panic("Join error see errno above");
+		}
+	}
+
+	return (error);
+}
+
+/*
+ * Hook function for new conn into CtlSo
+ * If this is triggered, we simply call accept to dequeue this conn without 
+ *  potential blocking.
+ */
+void
+somig_ctlso_newconn_hook(struct socket *head)
+{
+#ifdef SMCP
+	return;
+#else
+	int error;
+	struct socket *so;
+	//struct sockaddr *sa = NULL;
+	struct somig_peer_entry *peer;
+
+	KASSERT(head->so_mig_role == SOMIG_CTL, ("Called by non-ctlso"));
+	KASSERT(head != NULL, ("CtlSo is NULL"));
+	if ((head->so_options & SO_ACCEPTCONN) == 0) {
+		panic("CtlSo is not accepting");
+	}
+	
+	if (!SOLISTENING(head)) {
+		//send error back to replica
+		panic("CtlSo is not listening");
+	}
+
+	SOCK_LOCK(head);
+	error = solisten_dequeue(head, &so, ACCEPT4_INHERIT); //flag=0x1
+	if (error != 0) {
+		goto noconnection;
+	}
+
+	/* Connection has been removed from the listen queue. */
+	KNOTE_UNLOCKED(&head->so_rdsel.si_note, 0);
+
+	error = soaccept(so, NULL);//&sa);
+	if (error != 0)
+		goto noconnection;
+	
+	so->so_mig_role = SOMIG_CTL;
+	so->so_mig_hostso = head->so_mig_hostso;
+	KASSERT(so->so_mig_hostso != NULL, ("HostSo is NULL"));
+	(void)(*so->so_mig_func->so_mig_update_sooptions)(so);
+
+	peer = (struct somig_peer_entry *)malloc(sizeof(struct somig_peer_entry),
+		    M_TEMP, M_NOWAIT | M_ZERO);
+	peer->so = so;
+	peer->id = somig_alloc_id(so->so_mig_hostso);
+	so->so_mig_id = peer->id;
+	peer->role = SOMIG_REPLICA;
+	peer->state = SOMIG_SO_PENDING;
+	so->so_mig_pentry = peer;
+	if (!somig_add_peer_to_hostso(so->so_mig_hostso, peer, 0)) {
+		printf("TODO: Cannot add peer to hostso\n");
+		free(peer, M_TEMP);
+	}
+
+	return;
+noconnection:
+	//free(sa, M_SONAME);
+	panic("We need to handle this(accept/noconnection)");
+#endif
+}
+
+
+/*
+ *  Hook function for CtlSo disconnect event
+ *  If remote peer initiates disconnect, change peer state to
+ *  SOMIG_SO_DISCONNECTED to prevent further pktdup
+ *
+ *  Peer entry will be removed after tcp completely terminated.
+ */
+void
+somig_disconn_hook(struct socket *so)
+{
+#ifdef SMCP
+	return;
+#endif
+	struct socket *hso;
+	struct somig_peer_entry *peer;
+
+	KASSERT(so->so_mig_role == SOMIG_CTL, ("Called by Non CtlSo"));
+	if (so->so_mig_pentry->state == SOMIG_SO_DISCONNECTED) {
+		return;
+	}
+
+	hso = so->so_mig_hostso;
+	peer = so->so_mig_pentry;
+	if (peer->state == SOMIG_SO_DISCONNECTED) {
+		somig_close(peer);
+	} else {
+		if (hso->so_count != 0) {
+			/*
+			if (SOLISTENING(hso)) {
+				hso->so_error = ECONNABORTED;
+				wakeup_all(&hso->so_mig_peer_size);
+				wakeup_all(&hso->so_mig_join);
+				hso->so_error = 0;
+			}
+			*/
+
+			peer->state = SOMIG_SO_DISCONNECTED;
+			SOCK_LOCK(hso);
+			hso->so_mig_peer_size--;
+			SOCK_UNLOCK(hso);	
+		}
+	}
+	printf("Closed????\n");
+}
+
+/*
+ * Replica socket initialization function
+ * Initialize replica socket after connecting to primary
+ * Note that the socket has to be in uninitialized state
+ */
+int
+somig_init_replica(struct socket *so, struct thread *td)
+{
+	int error;
+	struct somig_peer_entry *peer;
+
+	error = ENOTCONN;
+	/* Find the CtlSo connected to primary */
+	TAILQ_FOREACH(peer, &so->so_mig_peer, list) {
+		if (peer->role == SOMIG_PRIMARY) {
+			so->so_options |= SO_NEEDSYNC;
+#ifdef SMCP
+			error = (*so->so_mig_func->so_mig_sync)(peer->smcpcb); 
+#else
+			error = (*peer->so->so_mig_func->so_mig_sync)(peer->so); 
+#endif
+			break;
+		}
+	}
+	SOCK_LOCK(so);
+	so->so_state &= ~SS_NOFDREF;
+	SOCK_UNLOCK(so);
+	return (error);
+}
+
+/*
+ * Safely disconnect replica without affecting client
+ * Without promotion, what we have is just a virtually connected so.
+ * If we want to disconnect replica safely, we cannot let it send out 
+ * the actual tcp close pkt.
+ */
+int
+somig_disconnect_replica(struct socket *so)
+{
+#ifdef SMCP
+	return (0);
+#endif
+	int error = 0;
+	
+	KASSERT(so != NULL, ("Null So"));
+	KASSERT(so->so_mig_role == SOMIG_REPLICA, ("Called by Non REPLICA So"));
+	error = (*so->so_mig_func->so_mig_disconnect)(so);
+	return (error);
+}
+
+/*
+ * Insert a peer entry into hostso
+ */
+int
+somig_add_peer_to_hostso(struct socket *hso, struct somig_peer_entry *peer,
+    int replace)
+{
+	int rt = 1;
+	uint8_t role;
+	struct somig_peer_entry *p;
+
+	KASSERT(hso != NULL, ("%s[%d]: NULL hostso", __func__, __LINE__));
+	KASSERT(peer != NULL, ("%s[%d]: NULL peerentry", __func__, __LINE__));
+
+	role = peer->role;
+	TAILQ_FOREACH(p, &hso->so_mig_peer, list) {
+#ifdef SMCP
+		if (p->id == peer->id) {
+#else
+		if (p->id == peer->so->so_mig_id) {
+#endif
+			if (replace != 0) {
+				/* replace with existing */
+				//XXX: in theory, there should not be any
+				//  identical node
+				panic(
+				    "There should not be any indentical node in HostSO peer list");
+			}
+			return 0;
+		}
+	}
+	
+#ifdef SMCP
+	peer->hso = hso;
+#else
+	peer->so->so_mig_hostso = hso;
+#endif
+	hso->so_mig_total_size++;
+	if (peer->state == SOMIG_SO_CONNECTED)
+		if (peer->role == SOMIG_PRIMARY || peer->role == SOMIG_REPLICA) {
+			hso->so_mig_peer_size++;
+		}
+	TAILQ_INSERT_TAIL(&hso->so_mig_peer, peer, list);
+	return (rt);
+}
+
+/*
+ * Check if the operation passed through sosetopt/sogetopt is valid
+ */
+int
+somig_opcheck(struct socket *so, int op)
+{
+	int error;
+	
+	KASSERT(so != NULL, ("Null So"));
+
+	error = 0;
+	switch (op) {
+#ifdef SMCP
+	case SO_MIG_PREBIND:
+		if ((so->so_mig_role != SOMIG_REPLICA) &&
+		    (so->so_mig_role != SOMIG_PRIMARY)){
+			error = ESOCKTNOSUPPORT;
+		}
+		//if (so->smcpcb == NULL) {
+		//	error = EINVAL;
+		//}
+		break;
+#endif
+	case SO_MIG_BIND:
+		if (so->so_mig_role == SOMIG_NONE)
+			error = ESOCKTNOSUPPORT;
+		break;
+	case SO_MIG_LISTEN:
+		if ((so->so_mig_role != SOMIG_PRIMARY) && 
+		    (so->so_mig_role != SOMIG_REPLICA)) 
+			error = ESOCKTNOSUPPORT;
+		break;
+	case SO_MIG_CONNECT:
+		if (so->so_mig_role != SOMIG_REPLICA)
+			error = ESOCKTNOSUPPORT;
+		break;
+	case SO_MIG_MIGRATE:
+		if (so->so_mig_role == SOMIG_NONE)
+			error = ESOCKTNOSUPPORT;
+		break;
+	default:
+		panic("Invalid op type %d\n", op);
+		break;
+	}
+
+	return (error);
+}
+
+/*
+ * Alloc a new ID for REPLICA
+ */
+uint8_t
+somig_alloc_id(struct socket *head)
+{
+	/* TODO: temp solution */
+	return (head->so_mig_id_seed++);
+}
+
+/*
+ * Copy somig extra info from SRC to DST (socket)
+ * Used mainly in accept stage
+ * Mode:
+ *   SOMIG_DUP_ALL: 1:1 copy.
+ *   SOMIG_DUP_INHERIT: only copy user setting. Used for replicated listening SO
+ */
+void
+somig_dup(struct socket *src, struct socket *dst, int mode)
+{
+	if (src == NULL || dst == NULL) 
+		return;
+
+	if (mode == SOMIG_DUP_ALL) {
+		dst->so_mig_role = src->so_mig_role;
+		dst->so_mig_id = src->so_mig_id;
+		dst->so_mig_virgin = src->so_mig_virgin;
+		bcopy(src->so_mig_token, dst->so_mig_token, 129);
+		dst->so_mig_state = src->so_mig_state;
+#ifdef SMCP
+		//dst->smcpcb = src->smcpcb;
+		dst->so_vnet = src->so_vnet;
+#else
+		dst->so_mig_ctl = src->so_mig_ctl;
+#endif
+		dst->so_mig_hostso = src->so_mig_hostso;
+		dst->so_mig_peer = src->so_mig_peer;
+		dst->so_mig_peer_size = src->so_mig_peer_size;
+		dst->so_mig_total_size = src->so_mig_total_size;
+		dst->so_mig_notifyfd = src->so_mig_notifyfd;
+		dst->so_mig_func = src->so_mig_func;
+		dst->so_mig_primary_addr = src->so_mig_primary_addr;
+		dst->so_mig_local_ctl_addr = src->so_mig_local_ctl_addr;
+		if (src->so_mig_role == SOMIG_CTL) {
+			dst->so_mig_pentry = src->so_mig_pentry;
+		}
+	} else if (mode == SOMIG_DUP_INHERIT) {
+		bcopy(src->so_mig_token, dst->so_mig_token, 129);
+		dst->so_mig_func = src->so_mig_func;
+		dst->so_mig_primary_addr = src->so_mig_primary_addr;
+		dst->so_mig_local_ctl_addr = src->so_mig_local_ctl_addr;
+	}
+}
+
+void 
+somig_timeprint(const char * func, int line, void *id, ...)
+{
+	static char buf[256][256];
+	static char buf2[256];
+	static int count;
+	char * fmt;
+	struct timeval tn;
+	va_list ap;
+	long sec, ms;
+
+	microtime(&tn);
+	sec = tn.tv_sec;
+	ms = tn.tv_usec; // / 1000;
+
+	count %= 256;
+
+	va_start(ap, id);
+	fmt = va_arg(ap, char *);
+	vsnprintf(buf2, 200, fmt, ap);
+	va_end(ap);
+
+	snprintf(buf[count], 255, "%s:%d [%ld.%ldus][%p] %s", 
+	    func, line, sec, ms, id, buf2);
+
+	CTR1(KTR_SPARE4, "%s", buf[count]);
+	count++;
+}
+
+#endif

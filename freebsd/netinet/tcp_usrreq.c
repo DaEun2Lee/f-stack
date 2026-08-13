@@ -1759,6 +1759,10 @@ static void
 tcp_fill_info(struct tcpcb *tp, struct tcp_info *ti)
 {
 
+#ifdef SOMIGRATION
+   struct socket *so;
+#endif
+
 	INP_WLOCK_ASSERT(tp->t_inpcb);
 	bzero(ti, sizeof(*ti));
 
@@ -1797,11 +1801,20 @@ tcp_fill_info(struct tcpcb *tp, struct tcp_info *ti)
 	ti->tcpi_rcv_ooopack = tp->t_rcvoopack;
 	ti->tcpi_snd_zerowin = tp->t_sndzerowin;
 #ifdef TCP_OFFLOAD
-	if (tp->t_flags & TF_TOE) {
-		ti->tcpi_options |= TCPI_OPT_TOE;
-		tcp_offload_tcp_info(tp, ti);
-	}
+        if (tp->t_flags & TF_TOE) {
+                ti->tcpi_options |= TCPI_OPT_TOE;
+                tcp_offload_tcp_info(tp, ti);
+        }
 #endif
+
+#ifdef SOMIGRATION
+        so = tp->t_inpcb->inp_socket;
+        ti->tcpi_smg_bufsize = so->so_mig_pkt_buffered;
+        ti->tcpi_smg_bufsize_cso = so->so_mig_pkt_buffered_cso;
+        ti->tcpi_cli_cpu_id = so->so_mig_cli_cpu;
+        ti->tcpi_smg_cpu_id = so->so_mig_smg_cpu;
+#endif
+
 }
 
 /*
