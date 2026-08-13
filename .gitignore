@@ -40,3 +40,11 @@ SMEDockerfile
 *before*
 *.log
 wanacc_fstack
+
+# Local backup / temporary files
+*.bak
+*.save
+*.swp
+*before*
+*.log
+wanacc_fstack
