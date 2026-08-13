@@ -1,192 +1,448 @@
-[![Build Status](https://travis-ci.org/F-Stack/f-stack.svg?branch=master)](https://travis-ci.org/F-Stack/f-stack)
+# HA/TCP Integration for F-Stack
 
-# F-Stack
-![](F-Stack.png)
+This repository contains an F-Stack version modified to support the HA/TCP FreeBSD networking stack and the HA/TCP WAN Accelerator.
 
-## Introduction
+The purpose of this repository is to preserve the working HA/TCP–F-Stack integration and make it reproducible on other servers.
 
-With the rapid development of Network Interface Cards the poor performance of data packet processing with the Linux kernel has become the bottleneck in modern network systems. Yet, the increasing demands of the Internet's growth demand a higher performant network processing solution. Kernel bypass has emerged to catch more and more attention. There are various similar technologies such as: DPDK, NETMAP and PF_RING. The main idea of kernel bypass is that Linux is only used to deal with control flow; all data streams are processed in user space. Therefore, kernel bypass can avoid performance bottlenecks caused by kernel packet copying, thread scheduling, system calls, and interrupts. Furthermore, kernel bypass can achieve higher performance with multi-optimizing methods. Within various techniques, DPDK has been widely used because of it's more thorough isolation from kernel scheduling and active community support.
+The original F-Stack README is preserved as [`README_original.md`](./README_original.md).
 
-[F-Stack](http://www.f-stack.org/?from=github) is an open source high performant network framework based on DPDK with the following characteristics:
+## Repository Structure
 
-1. Ultra high network performance which the network card can achieve under full load: 10 million concurrent connections, 5 million RPS, 1 million CPS.
-2. Transplant FreeBSD 11.01 user space stack, which provides a complete stack function, and cut a great amount of irrelevant features. This greatly enhances network performance.
-3. Support Nginx, Redis, and other mature applications. Services can easily use F-Stack.
-4. Easy to extend with multi-process architecture.
-5. Provides micro thread interface. Various applications with stateful applications can easily use F-Stack to get high performance without processing complex asynchronous logic.
-6. Provide an Epoll/Kqueue interface that allow many kinds of applications to easily use F-Stack.
+The important branches are:
 
-## History
+```text
+main
+├── server1-20260813
+├── server2-20260813
+└── integrated
+```
 
-To deal with the increasingly severe DDoS attacks the authorized DNS server of Tencent Cloud DNSPod switched from Gigabit Ethernet to 10-Gigabit at the end of 2012. We faced several options: one is to continue to use the original network stack in the Linux kernel, another is to use kernel bypass techniques. After several rounds of investigation; we finally chose to develop our next generation of DNS server based on DPDK. The reason is DPDK provides ultra-high performance and can be seamlessly extended to 40G, or even 100G NIC, in the future.
+- `server1-20260813`
+  - Code used on Server 1.
+- `server2-20260813`
+  - Code used on Server 2.
+- `integrated`
+  - Integrated version of the HA/TCP + F-Stack modifications.
+  - Recommended branch for reproducing the experiment on another server.
 
-After several months of development and testing, DKDNS, high-performance DNS server based on DPDK officially released in October 2013. It's capable of achieving up to 11 million QPS with a single 10GE port and 18.2 million QPS with two 10GE ports. And then we developed a user-space TCP/IP stack called F-Stack that can process 0.6 million RPS with a single 10GE port.
+The main modified components are:
 
-With the fast growth of Tencent Cloud more and more of our services needed higher network access performance. Meanwhile, F-Stack was continuing to improve, being driven by our business growth, and, ultimately developed into a general network access framework. But our initial TCP/IP stack couldn't meet the needs of these services. Continuing to develop and maintain a complete high performance network stack would have been too expensive. After evaluating several plans; we finally determined to port FreeBSD's (11.0 stable) TCP/IP stack into F-Stack. Not only does this allow us to stop reinventing the wheel, we can take advantage of the the improvements the FreeBSD community will bring in the future. Thanks to [libplebnet](https://gitorious.org/freebsd/kmm-sandbox/commit/fa8a11970bc0ed092692736f175925766bebf6af?p=freebsd:kmm-sandbox.git;a=tree;f=lib/libplebnet;h=ae446dba0b4f8593b69b339ea667e12d5b709cfb;hb=refs/heads/work/svn_trunk_libplebnet) and [libuinet](https://github.com/pkelsey/libuinet) this work became a lot easier.
+```text
+freebsd/
+    HA/TCP-related FreeBSD TCP/IP stack modifications
 
-With the rapid development of all kinds of applications, in order to help different APPs quick and easily use F-Stack, F-Stack has integrated Nginx, Redis and other commonly used APPs, and a micro thread framework, and provides a standard Epoll/Kqueue interface.
+lib/Makefile
+    F-Stack build changes required for the HA/TCP integration
 
-Currently, besides authorized DNS server of DNSPod, there are various products in Tencent Cloud has used the F-Stack, such as HttpDNS (D+), COS access module, CDN access module, etc..
+example/wan_acc/
+    WAN Accelerator adapted to run with F-Stack
 
-## Quick Start
+scripts/apply_hatcp.sh
+    Script for applying the integrated HA/TCP changes
+    to another F-Stack checkout
 
-    # clone F-Stack
-    mkdir -p /data/f-stack
-    git clone https://github.com/F-Stack/f-stack.git /data/f-stack
+config.server1.ini
+    F-Stack configuration used for Server 1
 
-    # Install libnuma-dev
-    yum install numactl-devel          # on Centos
-    #sudo apt-get install libnuma-dev  # on Ubuntu
+config.server2.ini
+    F-Stack configuration used for Server 2
+```
 
-    # Install dependencies (FreeBSD only)
-    #pkg install meson pkgconf py38-pyelftools
+## HA/TCP Integration Overview
 
-    cd f-stack
-    # Compile DPDK
-    cd dpdk/
-    meson -Denable_kmods=true build
-    ninja -C build
-    ninja -C build install
+HA/TCP is implemented in the FreeBSD TCP/IP stack.
 
-    # Set hugepage (Linux only)
-    # single-node system
-    echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+The original HA/TCP implementation was based on FreeBSD 13.1, while the F-Stack version used during this experiment contained a different FreeBSD version.
 
-    # or NUMA (Linux only)
-    echo 1024 > /sys/devices/system/node/node0/hugepages/hugepages-2048kB/nr_hugepages
-    echo 1024 > /sys/devices/system/node/node1/hugepages/hugepages-2048kB/nr_hugepages
+Therefore, the HA/TCP implementation could not simply be copied into F-Stack.
 
-    # Using Hugepage with the DPDK (Linux only)
-    mkdir /mnt/huge
-    mount -t hugetlbfs nodev /mnt/huge
+The integration included:
 
-    # Close ASLR; it is necessary in multiple process (Linux only)
-    echo 0 > /proc/sys/kernel/randomize_va_space
+- HA/TCP TCP migration support
+- SMCP support
+- HA/TCP-related socket changes
+- HA/TCP TCP input/output path changes
+- HA/TCP state migration structures
+- F-Stack build modifications
+- WAN Accelerator integration with F-Stack
 
-    # Install python for running DPDK python scripts
-    sudo apt install python # On ubuntu
-    #sudo pkg install python # On FreeBSD
+Important HA/TCP-specific files include:
 
-    # Offload NIC
-    # For Linux:
-    modprobe uio
-    insmod /data/f-stack/dpdk/build/kernel/linux/igb_uio/igb_uio.ko
-    insmod /data/f-stack/dpdk/build/kernel/linux/kni/rte_kni.ko carrier=on # carrier=on is necessary, otherwise need to be up `veth0` via `echo 1 > /sys/class/net/veth0/carrier`
-    python dpdk-devbind.py --status
-    ifconfig eth0 down
-    python dpdk-devbind.py --bind=igb_uio eth0 # assuming that use 10GE NIC and eth0
+```text
+freebsd/netinet/tcp_migration.c
+freebsd/netinet/tcp_migration.h
+freebsd/netinet/tcp_migration_mbuf.c
+freebsd/netinet/tcp_migration_var.h
+freebsd/netinet/smcp.c
+freebsd/netinet/smcp.h
+```
 
-    # For FreeBSD:
-    # Refer DPDK FreeBSD guide to set tunables in /boot/loader.conf
-    # Below is an example used for our testing machine
-    #echo "hw.nic_uio.bdfs=\"2:0:0\"" >> /boot/loader.conf
-    #echo "hw.contigmem.num_buffers=1" >> /boot/loader.conf
-    #echo "hw.contigmem.buffer_size=1073741824" >> /boot/loader.conf
-    #kldload contigmem
-    #kldload nic_uio
+Several existing FreeBSD TCP and socket files were also modified.
 
-    # On Ubuntu, use gawk instead of the default mawk.
-    #sudo apt-get install gawk  # or execute `sudo update-alternatives --config awk` to choose gawk.
+## Recommended Installation Method
 
-    # Install dependencies for F-Stack
-    sudo apt install gcc make libssl-dev                            # On ubuntu
-    #sudo pkg install gcc gmake openssl pkgconf libepoll-shim       # On FreeBSD
+There are two ways to reproduce the modified environment.
 
-    # Upgrade pkg-config while version < 0.28
-    #cd /data
-    #wget https://pkg-config.freedesktop.org/releases/pkg-config-0.29.2.tar.gz
-    #tar xzvf pkg-config-0.29.2.tar.gz
-    #cd pkg-config-0.29.2
-    #./configure --with-internal-glib
-    #make
-    #make install
-    #mv /usr/bin/pkg-config /usr/bin/pkg-config.bak
-    #ln -s /usr/local/bin/pkg-config /usr/bin/pkg-config
- 
-    # Compile F-Stack
-    export FF_PATH=/data/f-stack
-    export PKG_CONFIG_PATH=/usr/lib64/pkgconfig:/usr/local/lib64/pkgconfig:/usr/lib/pkgconfig
-    cd /data/f-stack/lib/
-    make    # On Linux
-    #gmake   # On FreeBSD
+### Method 1 — Clone the Integrated Repository
 
-    # Install F-STACK
-    # libfstack.a will be installed to /usr/local/lib
-    # ff_*.h will be installed to /usr/local/include
-    # start.sh will be installed to /usr/local/bin/ff_start
-    # config.ini will be installed to /etc/f-stack.conf
-    make install    # On Linux
-    #gmake install   # On FreeBSD
+This is the simplest and recommended method.
 
-#### Nginx
+```bash
+cd /data
 
-    cd app/nginx-1.16.1
-    bash ./configure --prefix=/usr/local/nginx_fstack --with-ff_module
-    make
-    make install
-    cd ../..
-    /usr/local/nginx_fstack/sbin/nginx
+git clone https://github.com/DaEun2Lee/f-stack.git f-stack-hatcp
 
-for more details, see [nginx guide](https://github.com/F-Stack/f-stack/blob/master/doc/F-Stack_Nginx_APP_Guide.md).
+cd f-stack-hatcp
 
-#### Redis
+git switch integrated
+```
 
-    cd app/redis-6.2.6/deps/jemalloc
-    ./autogen.sh 
-    cd app/redis-6.2.6/
-    make
-    make install
+This directly provides the integrated HA/TCP + F-Stack source tree.
 
-  If KNI is enabled in the configuration file, you should create a virtual NIC after F-Stack started, and set the ipaddr, netmask, mac addr, route table, etc. These addrs must be same with F-Stack.
+After cloning, configure the server-specific `config.ini` and build F-Stack.
 
-  If you don't have another management port, you should execute a script like this.
+### Method 2 — Apply HA/TCP Changes to an Existing F-Stack Checkout
 
-    /usr/local/nginx_fstack/sbin/nginx
-    sleep 10
-    ifconfig veth0 <ipaddr>  netmask <netmask>  broadcast <broadcast> hw ether <mac addr>
-    route add -net 0.0.0.0 gw <gateway> dev veth0
-    echo 1 > /sys/class/net/veth0/carrier # if `carrier=on` not set while `insmod rte_kni.ko` 
-    # route add -net ...  # other route rules
+Use this method when a clean F-Stack repository has already been installed and only the HA/TCP modifications should be applied.
 
-## Nginx Testing Result
+Example layout:
 
-Test environment
+```text
+/data/f-stack
+    Clean F-Stack checkout
 
-    NIC:Intel Corporation Ethernet Controller XL710 for 40GbE QSFP+
-    CPU:Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz(NUMA)
-    Memory：128G
-    OS:CentOS Linux release 7.2 (Final)
-    Kernel：3.10.104-1-tlinux2-0041.tl2
+/data/f-stack-hatcp-source
+    This repository, integrated branch
+```
 
-Nginx uses linux kernel's default config, all soft interrupts are working in the first CPU core.
+Clone this repository:
 
-Nginx si means modify the smp_affinity of every IRQ, so that the decision to service an interrupt with a particular CPU is made at the hardware level, with no intervention from the kernel.
+```bash
+cd /data
 
-Nginx Reuseport means enable "reuseport" in `nginx.conf`.
+git clone \
+    --branch integrated \
+    https://github.com/DaEun2Lee/f-stack.git \
+    f-stack-hatcp-source
+```
 
-Nginx_FStack's 600 cache bytes' body was returned directly in nginx.conf.
+Make sure the clean F-Stack repository exists:
 
-All of these test cases use CPUs' physical cores.
+```bash
+cd /data
 
+git clone https://github.com/F-Stack/f-stack.git f-stack
+```
 
-CPS (Connection:close, Small data packet)  test result
-![](CPS.png)
+The target F-Stack version should match the version used when the HA/TCP port was developed.
 
-CPS_Reuseport (Connection:close, Small data packet)  test result, This test case runs in a different test environment
-![](CPS_Reuseport.png)
+Then run:
 
-RPS (Connection:Keep-Alive, Small data packet) test data
-![](RPS.png)
+```bash
+/data/f-stack-hatcp-source/scripts/apply_hatcp.sh \
+    /data/f-stack
+```
 
-Bandwidth (Connection:Keep-Alive, 3.7k bytes data packet) test data
-![](Bandwidth.png)
+The script applies the integrated changes to:
 
-## Licenses
-See [LICENSE](LICENSE)
+```text
+freebsd/
+lib/Makefile
+example/wan_acc/
+```
 
-## Join us
+The script intentionally does **not** overwrite `config.ini`, because network and DPDK configuration is server-dependent.
 
-Tencent Cloud F-Stack team developed F-Stack which is a general network framework based on DPDK and provides ultra high network performance. We are here looking for more and more talented people with great passion on technology to join us. You would have the chance to work with brightest minds on this planet and help Tencent cloud and F-stack continuously evolve. Send us your resume or refer your friend to us if you are interested in joining us.
+## Verify the Applied Changes
 
-Open Positions: Software engineer(C/C++), Web developer, IOS/Android developer, Product Manager, Operating Manager, etc.
-Contact: Please send your resume to [us](mailto:allanhuang@tencent.com)
+After running `apply_hatcp.sh`:
+
+```bash
+cd /data/f-stack
+
+git status --short
+```
+
+Check that the HA/TCP-specific files exist:
+
+```bash
+ls -l \
+freebsd/netinet/smcp.c \
+freebsd/netinet/smcp.h \
+freebsd/netinet/tcp_migration.c \
+freebsd/netinet/tcp_migration.h \
+freebsd/netinet/tcp_migration_mbuf.c \
+freebsd/netinet/tcp_migration_var.h
+```
+
+Check the WAN Accelerator:
+
+```bash
+ls example/wan_acc
+```
+
+## Server Configuration
+
+`config.ini` contains server-specific F-Stack and DPDK configuration.
+
+Do not assume that the configuration from Server 1 or Server 2 can be used unchanged on a new machine.
+
+Example configurations are stored separately:
+
+```text
+config.server1.ini
+config.server2.ini
+```
+
+For an environment equivalent to Server 1:
+
+```bash
+cp config.server1.ini config.ini
+```
+
+For an environment equivalent to Server 2:
+
+```bash
+cp config.server2.ini config.ini
+```
+
+Before running F-Stack, verify at least:
+
+- NIC device
+- DPDK-bound interface
+- IP address
+- port configuration
+- lcore configuration
+- CPU allocation
+
+The configuration may need to be changed when using another server.
+
+## Build F-Stack
+
+Set the F-Stack path:
+
+```bash
+export FF_PATH=/data/f-stack
+```
+
+If this repository itself is being used directly:
+
+```bash
+export FF_PATH=/data/f-stack-hatcp
+```
+
+Set the package configuration path if required:
+
+```bash
+export PKG_CONFIG_PATH=/usr/lib64/pkgconfig:/usr/local/lib64/pkgconfig:/usr/lib/pkgconfig
+```
+
+Build the F-Stack library:
+
+```bash
+cd "$FF_PATH/lib"
+
+make clean
+make
+```
+
+After a successful build, confirm that the library exists:
+
+```bash
+ls -lh "$FF_PATH/lib/libfstack.a"
+```
+
+## Build WAN Accelerator
+
+Move to the WAN Accelerator directory:
+
+```bash
+cd "$FF_PATH/example/wan_acc"
+```
+
+Use the Makefile corresponding to the desired HA/TCP configuration.
+
+For example:
+
+```bash
+make -f makefile_somig
+```
+
+If a clean rebuild is required:
+
+```bash
+make -f makefile_somig clean
+make -f makefile_somig
+```
+
+The exact Makefile should match the experiment configuration.
+
+## Experiment Topology
+
+The WAN Accelerator experiment uses the following logical path:
+
+```text
+Client
+   |
+   v
+WAN Accelerator (MS)
+   |
+   v
+WAN Accelerator (ES)
+   |
+   v
+HTTP Server
+```
+
+Both MS and ES use the F-Stack-based WAN Accelerator.
+
+The WAN Accelerator performs functions such as:
+
+- chunking
+- deduplication
+- compression
+- decompression
+- forwarding between client-side and server-side connections
+
+## Example WAN Accelerator Execution
+
+Example MS execution:
+
+```bash
+sudo ./wanacc \
+    -M ms \
+    -S <MS_LOCAL_IP> \
+    -p 3300 \
+    -E <ES_IP> \
+    -e 3301
+```
+
+Example ES execution:
+
+```bash
+sudo ./wanacc \
+    -M es \
+    -S <ES_LOCAL_IP> \
+    -p 3301 \
+    -E <HTTP_SERVER_IP> \
+    -e 3302
+```
+
+Values must be changed according to the current test environment.
+
+## WAN Accelerator Options
+
+Important options include:
+
+```text
+-M    WAN Accelerator mode (ms / es)
+-S    Local address
+-p    Local listening port
+-E    Destination address
+-e    Destination port
+-f    Front worker count
+-b    Back worker count
+-o    Feature-disable flags
+```
+
+Feature flags:
+
+```text
+-o 0x1    Disable deduplication
+-o 0x2    Disable compression
+```
+
+## Branches and Reproducibility
+
+The server-specific branches should be treated as snapshots.
+
+```text
+server1-20260813
+server2-20260813
+```
+
+They preserve the code that existed on each experimental server.
+
+New development and reproducible deployment should use:
+
+```text
+integrated
+```
+
+Avoid directly modifying the server snapshot branches unless the purpose is to preserve additional historical state.
+
+## Temporary and Backup Files
+
+Local backup and generated files should not be committed.
+
+Examples:
+
+```text
+*.bak
+*.save
+*.swp
+*before*
+*.log
+wanacc_fstack
+```
+
+These files are excluded from the integrated development workflow.
+
+## Updating the Integration
+
+When changing the HA/TCP/F-Stack integration:
+
+```bash
+git switch integrated
+```
+
+Make and test the changes.
+
+Then:
+
+```bash
+git add <modified-files>
+
+git commit -m "Describe the HA/TCP integration change"
+
+git push origin integrated
+```
+
+Changes should be tested before pushing whenever they affect:
+
+```text
+freebsd/
+lib/
+example/wan_acc/
+config.ini
+```
+
+## Original F-Stack Documentation
+
+The upstream F-Stack documentation that originally occupied this repository's README is preserved in:
+
+```text
+README_original.md
+```
+
+Refer to that document for the original F-Stack installation, architecture, DPDK setup, and upstream usage information.
+
+## Related Projects
+
+HA/TCP:
+
+```text
+https://github.com/rcslab/hatcp
+```
+
+HA/TCP fork:
+
+```text
+https://github.com/DaEun2Lee/hatcp
+```
+
+Modified F-Stack repository:
+
+```text
+https://github.com/DaEun2Lee/f-stack
+```
