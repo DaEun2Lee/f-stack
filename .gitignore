@@ -48,3 +48,12 @@ wanacc_fstack
 *before*
 *.log
 wanacc_fstack
+
+# Local backup / temporary files
+*.bak
+*.bak_*
+*.save
+*.swp
+*before*
+*.log
+wanacc_fstack
