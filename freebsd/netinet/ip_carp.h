@@ -152,6 +152,12 @@ struct ifaddr	*carp_iamatch6(struct ifnet *, struct in6_addr *);
 char *		carp_macmatch6(struct ifnet *, struct mbuf *, const struct in6_addr *);
 int		carp_forus(struct ifnet *, u_char *);
 
+#ifdef SOMIGRATION
+int		tcpmig_carp_promote(struct ifaddr *, int);
+int		tcpmig_carp_demote(struct ifaddr *, int);
+void		tcpmig_carp_ad_adjust(struct ifaddr *, int, char *);
+#endif
+
 /* These are external networking stack hooks for CARP */
 /* net/if.c */
 extern int (*carp_ioctl_p)(struct ifreq *, u_long, struct thread *);

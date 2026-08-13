@@ -130,6 +130,10 @@ __FBSDID("$FreeBSD$");
 
 #include <security/mac/mac_framework.h>
 
+#ifdef SOMIGRATION
+#include <netinet/tcp_migration.h>
+#endif
+
 const int tcprexmtthresh = 3;
 
 VNET_DEFINE(int, tcp_log_in_vain) = 0;
@@ -572,7 +576,7 @@ cc_ecnpkt_handler(struct tcpcb *tp, struct tcphdr *th, uint8_t iptos)
  */
 #ifdef INET6
 int
-tcp6_input(struct mbuf **mp, int *offp, int proto)
+tcp6_input_with_port(struct mbuf **mp, int *offp, int proto, uint16_t port)
 {
 	struct mbuf *m;
 	struct in6_ifaddr *ia6;
@@ -605,12 +609,32 @@ tcp6_input(struct mbuf **mp, int *offp, int proto)
 		ifa_free(&ia6->ia_ifa);
 
 	*mp = m;
-	return (tcp_input(mp, offp, proto));
+	return (tcp_input_with_port(mp, offp, proto, port));
+}
+
+int
+tcp6_input(struct mbuf **mp, int *offp, int proto)
+{
+	return (tcp6_input_with_port(mp, offp, proto, 0));
 }
 #endif /* INET6 */
 
+#ifdef SOMIGRATION
 int
-tcp_input(struct mbuf **mp, int *offp, int proto)
+tcp_input_with_port(struct mbuf **mp, int *offp, int proto, uint16_t port)
+{
+	return (tcpmig_input_with_port(mp, offp, proto, port,
+	    TM_PKT_BUFFER, NULL));
+}
+#endif
+
+int
+#ifdef SOMIGRATION
+tcpmig_input_with_port(struct mbuf **mp, int *offp, int proto, uint16_t port,
+    int op, void *pktdata)
+#else
+tcp_input_with_port(struct mbuf **mp, int *offp, int proto, uint16_t port)
+#endif
 {
 	struct mbuf *m = *mp;
 	struct tcphdr *th = NULL;
@@ -1493,6 +1517,12 @@ tcp_handle_wakeup(struct tcpcb *tp, struct socket *so)
 		SOCKBUF_UNLOCK_ASSERT(&so->so_snd);
 		sowwakeup(so);
 	}
+}
+
+int
+tcp_input(struct mbuf **mp, int *offp, int proto)
+{
+	return (tcp_input_with_port(mp, offp, proto, 0));
 }
 
 void

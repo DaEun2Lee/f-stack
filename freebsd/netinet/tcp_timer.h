@@ -89,6 +89,11 @@
 
 #define TCPTV_FINWAIT2_TIMEOUT (60*hz)         /* FIN_WAIT_2 timeout if no receiver */
 
+#ifdef SOMIGRATION
+#define TCPMIG_TIMO     (TCPTV_DELACK*2)
+#define TCPMIG_SLOWTIMO (TCPTV_DELACK*10)
+#endif
+
 /*
  * Minimum retransmit timer is 3 ticks, for algorithmic stability.
  * TCPT_RANGESET() will add another TCPTV_CPU_VAR to deal with
@@ -130,7 +135,11 @@
 
 #ifdef	TCPTIMERS
 static const char *tcptimers[] =
+#ifdef SOMIGRATION
+    { "REXMT", "PERSIST", "KEEP", "2MSL", "DELACK", "SOMIG" };
+#else
     { "REXMT", "PERSIST", "KEEP", "2MSL", "DELACK" };
+#endif
 #endif
 
 /*
@@ -154,6 +163,9 @@ struct tcp_timer {
 	struct	callout tt_keep;	/* keepalive */
 	struct	callout tt_2msl;	/* 2*msl TIME_WAIT timer */
 	struct	callout tt_delack;	/* delayed ACK timer */
+#ifdef SOMIGRATION
+	struct	callout tt_somig;	/* SOMIG timer */
+#endif
 	uint32_t	tt_flags;	/* Timers flags */
 	uint32_t	tt_draincnt;	/* Count being drained */
 };
@@ -166,7 +178,12 @@ struct tcp_timer {
 #define TT_PERSIST	0x0004
 #define TT_KEEP		0x0008
 #define TT_2MSL		0x0010
+#ifdef SOMIGRATION
+#define TT_SOMIG	0x0020
+#define TT_MASK		(TT_DELACK|TT_REXMT|TT_PERSIST|TT_KEEP|TT_2MSL|TT_SOMIG)
+#else
 #define TT_MASK		(TT_DELACK|TT_REXMT|TT_PERSIST|TT_KEEP|TT_2MSL)
+#endif
 
 /*
  * Suspend flags - used when suspending a timer
@@ -177,6 +194,9 @@ struct tcp_timer {
 #define TT_PERSIST_SUS	0x0400
 #define TT_KEEP_SUS	0x0800
 #define TT_2MSL_SUS	0x1000
+#ifdef SOMIGRATION
+#define TT_SOMIG_SUS	0x2000
+#endif
 
 #define TT_STOPPED	0x00010000
 
@@ -226,6 +246,10 @@ void	tcp_timer_keep(void *xtp);
 void	tcp_timer_persist(void *xtp);
 void	tcp_timer_rexmt(void *xtp);
 void	tcp_timer_delack(void *xtp);
+
+#ifdef SOMIGRATION
+void    tcp_timer_somig(void *xtp);
+#endif
 
 #endif /* _KERNEL */
 

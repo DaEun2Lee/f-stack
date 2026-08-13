@@ -1273,7 +1273,11 @@ kern_setsockopt(struct thread *td, int s, int level, int name, const void *val,
 	    &fp, NULL, NULL);
 	if (error == 0) {
 		so = fp->f_data;
+#ifdef SOMIGRATION
+		error = somigsetopt(so, &sopt, td);
+#else
 		error = sosetopt(so, &sopt);
+#endif
 		fdrop(fp, td);
 	}
 	return(error);

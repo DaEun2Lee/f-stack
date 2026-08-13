@@ -360,8 +360,16 @@ struct tcp_info {
 	u_int32_t	tcpi_rcv_ooopack;	/* Out-of-order packets */
 	u_int32_t	tcpi_snd_zerowin;	/* Zero-sized windows sent */
 
-	/* Padding to grow without breaking ABI. */
-	u_int32_t	__tcpi_pad[26];		/* Padding. */
+#ifdef SOMIGRATION
+        u_int32_t       tcpi_smg_bufsize;       /* SOMIG buffer size */
+        u_int32_t       tcpi_smg_bufsize_cso;   /* SOMIG CSO buffer size */
+        u_int32_t       tcpi_cli_cpu_id;        /* Client CPU ID */
+        u_int32_t       tcpi_smg_cpu_id;        /* SOMIG CPU ID */
+        u_int32_t       __tcpi_pad[22];
+#else
+        /* Padding to grow without breaking ABI. */
+        u_int32_t       __tcpi_pad[26];         /* Padding. */
+#endif
 };
 
 /*

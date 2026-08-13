@@ -71,6 +71,9 @@ __FBSDID("$FreeBSD$");
 #include <netinet/tcp_log_buf.h>
 #include <netinet/tcp_timer.h>
 #include <netinet/tcp_var.h>
+#ifdef SOMIGRATION
+#include <netinet/tcp_migration.h>
+#endif
 #include <netinet/tcp_seq.h>
 #include <netinet/cc/cc.h>
 #ifdef INET6
@@ -889,6 +892,49 @@ out:
 	CURVNET_RESTORE();
 }
 
+#ifdef SOMIGRATION
+void
+tcp_timer_somig(void *xtp)
+{
+        struct tcpcb *tp = xtp;
+        struct inpcb *inp;
+        struct socket *so;
+
+        CURVNET_SET(tp->t_vnet);
+
+        inp = tp->t_inpcb;
+        KASSERT(inp != NULL,
+            ("%s: tp %p tp->t_inpcb == NULL", __func__, tp));
+
+        so = inp->inp_socket;
+        if (so == NULL)
+                goto out;
+
+#ifndef SMCP
+        if (so->so_mig_role != SOMIG_CTL)
+                goto out;
+#endif
+
+        INP_WLOCK(inp);
+        if (callout_pending(&tp->t_timers->tt_somig) ||
+            !callout_active(&tp->t_timers->tt_somig))
+                goto unlock;
+
+        callout_deactivate(&tp->t_timers->tt_somig);
+        if ((inp->inp_flags & INP_DROPPED) != 0)
+                goto unlock;
+
+        INP_WUNLOCK(inp);
+        tcpmig_flushpkt_timo(so);
+        goto out;
+
+unlock:
+        INP_WUNLOCK(inp);
+out:
+        CURVNET_RESTORE();
+}
+#endif
+
 void
 tcp_timer_activate(struct tcpcb *tp, uint32_t timer_type, u_int delta)
 {
@@ -926,6 +972,12 @@ tcp_timer_activate(struct tcpcb *tp, uint32_t timer_type, u_int delta)
 			t_callout = &tp->t_timers->tt_2msl;
 			f_callout = tcp_timer_2msl;
 			break;
+#ifdef SOMIGRATION
+                case TT_SOMIG:
+                        t_callout = &tp->t_timers->tt_somig;
+                        f_callout = tcp_timer_somig;
+                        break;
+#endif
 		default:
 			if (tp->t_fb->tfb_tcp_timer_activate) {
 				tp->t_fb->tfb_tcp_timer_activate(tp, timer_type, delta);
@@ -961,6 +1013,11 @@ tcp_timer_active(struct tcpcb *tp, uint32_t timer_type)
 		case TT_2MSL:
 			t_callout = &tp->t_timers->tt_2msl;
 			break;
+#ifdef SOMIGRATION
+                case TT_SOMIG:
+                        t_callout = &tp->t_timers->tt_somig;
+                        break;
+#endif
 		default:
 			if (tp->t_fb->tfb_tcp_timer_active) {
 				return(tp->t_fb->tfb_tcp_timer_active(tp, timer_type));
@@ -1005,6 +1062,12 @@ tcp_timer_suspend(struct tcpcb *tp, uint32_t timer_type)
 			t_flags = TT_2MSL_SUS;
 			t_callout = &tp->t_timers->tt_2msl;
 			break;
+#ifdef SOMIGRATION
+                case TT_SOMIG:
+                        t_flags = TT_SOMIG_SUS;
+                        t_callout = &tp->t_timers->tt_somig;
+                        break;
+#endif
 		default:
 			panic("tp:%p bad timer_type 0x%x", tp, timer_type);
 	}
@@ -1070,6 +1133,14 @@ tcp_timers_unsuspend(struct tcpcb *tp, uint32_t timer_type)
 				}
 			}
 			break;
+#ifdef SOMIGRATION
+                case TT_SOMIG:
+                        if (tp->t_timers->tt_flags & TT_SOMIG_SUS) {
+                                tp->t_timers->tt_flags &= ~TT_SOMIG_SUS;
+                                tcp_timer_activate(tp, TT_SOMIG, TCPMIG_TIMO);
+                        }
+                        break;
+#endif
 		default:
 			panic("tp:%p bad timer_type 0x%x", tp, timer_type);
 	}
@@ -1097,6 +1168,11 @@ tcp_timer_stop(struct tcpcb *tp, uint32_t timer_type)
 		case TT_2MSL:
 			t_callout = &tp->t_timers->tt_2msl;
 			break;
+#ifdef SOMIGRATION
+                case TT_SOMIG:
+                        t_callout = &tp->t_timers->tt_somig;
+                        break;
+#endif
 		default:
 			if (tp->t_fb->tfb_tcp_timer_stop) {
 				/*

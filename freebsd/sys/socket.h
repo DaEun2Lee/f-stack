@@ -97,6 +97,24 @@ typedef	__uintptr_t	uintptr_t;
 #endif
 
 /*
+ * SOMIG states
+ */
+#ifdef SOMIGRATION
+#define SOMIG_NONE      0
+#define SOMIG_REPLICA   1
+#define SOMIG_CTL       2
+#define SOMIG_PRIMARY   3
+
+#define SOMIG_MIGRATION_FLAG_LB             0x00000001
+#define SOMIG_MIGRATION_FLAG_FAIL           0x00000002
+#define SOMIG_MIGRATION_FLAG_CARP_DEMOTION  0x10000000
+#define SOMIG_MIGRATION_FLAG_FORCE_FAIL     0x80000000
+
+#define SOMIG_SOCKBUF_RCV_DEFAULT_SIZE      1048576
+#define SOMIG_SOCKBUF_SND_DEFAULT_SIZE      1048576
+#endif
+
+/*
  * Types
  */
 #define	SOCK_STREAM	1		/* stream socket */
@@ -147,6 +165,9 @@ typedef	__uintptr_t	uintptr_t;
 #define	SO_NO_OFFLOAD	0x00004000	/* socket cannot be offloaded */
 #define	SO_NO_DDP	0x00008000	/* disable direct data placement */
 #define	SO_REUSEPORT_LB	0x00010000	/* reuse with load balancing */
+#ifdef SOMIGRATION
+#define     SO_NEEDSYNC     0x10000000
+#endif
 
 /*
  * Additional options, not kept in so_options.
@@ -172,6 +193,25 @@ typedef	__uintptr_t	uintptr_t;
 #define	SO_TS_CLOCK	0x1017		/* clock type used for SO_TIMESTAMP */
 #define	SO_MAX_PACING_RATE	0x1018	/* socket's max TX pacing rate (Linux name) */
 #define	SO_DOMAIN	0x1019		/* get socket domain */
+
+#ifdef SOMIGRATION
+#define SO_MIG_ROLE     0x1020
+#define SO_MIG_ID       0x1021
+#define SO_MIG_SIZE     0x1022
+#define SO_MIG_TOKEN    0x1023
+#define SO_MIG_BIND     0x1024
+#ifdef SMCP
+#define SO_MIG_PREBIND  0x1025
+#endif
+#define SO_MIG_LISTEN   0x1026
+#define SO_MIG_CONNECT  0x1027
+#define SO_MIG_MIGRATE  0x1028
+#define SO_MIG_DEBUG    0x1029
+#define SO_MIG_DUMP_CB  0x1030
+#ifdef SOMIG_TIMING_DIAG
+#define SO_MIG_TIMING_DIAG  0x1031
+#endif
+#endif
 #endif
 
 #if __BSD_VISIBLE
@@ -319,6 +359,17 @@ struct accept_filter_arg {
 #define AF_VENDOR45 129
 #define AF_VENDOR46 131
 #define AF_VENDOR47 133
+#endif
+
+/*
+ * Structure used by kernel to identify
+ * the target migration node.
+ */
+#ifdef SOMIGRATION
+struct somig_migopt {
+        uint32_t node;
+        uint32_t flag;
+};
 #endif
 
 /*
